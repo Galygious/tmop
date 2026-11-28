@@ -728,7 +728,10 @@ fn history_strip(p: &egui::Painter, rect: Rect, fd: &FrameData<'_>, pal: &Palett
     let (disk_v, disk_u) = split_unit(&disk_rate);
     let (net_v, net_u) = split_unit(&net_rate);
     let n = SPARK_LEN;
-    let (left, mid) = match iv {
+    // The tails end at the newest sample, so the history's clock places them by time (#201); the
+    // axis then counts updates of the clock's step.
+    let clock = h.sample_clock();
+    let (left, mid) = match clock.map(|c| Duration::from_secs_f32(c.step())).or(iv) {
         Some(d) => (span_text(n as f32 * d.as_secs_f32()), span_text(n as f32 * d.as_secs_f32() / 2.0)),
         None => (format!("{n}"), format!("{}", n / 2)),
     };
@@ -749,7 +752,7 @@ fn history_strip(p: &egui::Painter, rect: Rect, fd: &FrameData<'_>, pal: &Palett
             let x = graph.left() + graph.width() * k as f32 / 4.0;
             p.line_segment([pos2(x, graph.top()), pos2(x, graph.bottom())], line);
         }
-        widgets::sparkline(p, graph, &lines, 0.15, net);
+        widgets::sparkline_timed(p, graph, &lines, 0.15, net, clock);
         let ay = graph.bottom() + 6.0;
         p.text(pos2(graph.left(), ay), Align2::LEFT_TOP, &left, theme::mono(10.0), pal.text_faint);
         p.text(pos2(graph.center().x, ay), Align2::CENTER_TOP, if net { "\u{2193} solid \u{b7} \u{2191} dashed" } else { mid.as_str() }, theme::mono(10.0), pal.text_faint);
