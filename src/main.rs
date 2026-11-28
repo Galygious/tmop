@@ -30,7 +30,7 @@
 use std::io::{self, BufWriter, Write};
 use tmop::metrics::Collector;
 use tmop::settings;
-use tmop::ui::{App, Launch, Page};
+use tmop::ui::{placement, App, Launch, Page};
 
 /// Exit code for a command that prints to stdout. A reader that closes the pipe early
 /// (`| head -1`, `| grep -q`) is a normal end, not an error; `println!` would panic on it (#78).
@@ -402,6 +402,7 @@ fn main() -> eframe::Result<()> {
         shot,
         tray: args.iter().any(|a| a == tmop::tray::FLAG || a == tmop::tray::FLAG_ALIAS),
         replacing: false,
+        restore: None,
     };
     let size = value(&["--window-size="]).and_then(|s| {
         let (w, h) = s.split_once(['x', 'X', ','])?;
@@ -431,17 +432,18 @@ fn main() -> eframe::Result<()> {
             }
         }
     }
-    let launch = Launch { replacing, ..launch };
+    let mut launch = Launch { replacing, ..launch };
     if let Some(skin) = value(&["--popout-skin="]) {
         settings.popout.skin = skin;
     }
+    let maximized = args.iter().any(|a| a == "--maximized") || (!popout_only && size.is_none() && settings.window.maximized);
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title(format!("{} \u{2013} {}", tmop::APP_NAME, tmop::APP_LONG_NAME))
         .with_app_id(tmop::APP_ID)
         .with_inner_size(size.unwrap_or([1320.0, 860.0]))
         // The main window opens as it was closed, unless a size is asked for; the pop-out alone
         // has its own fixed size.
-        .with_maximized(args.iter().any(|a| a == "--maximized") || (!popout_only && size.is_none() && settings.window.maximized));
+        .with_maximized(maximized);
     if let Some(plan) = &launch.shot {
         settings.appearance.theme = plan.theme.clone();
         settings.popout.mode = "off".into();
@@ -465,15 +467,36 @@ fn main() -> eframe::Result<()> {
     if !popout_only {
         viewport = viewport.with_min_inner_size([900.0, 600.0]);
     }
+    let mut popout_width = 0.0;
     if popout_only {
         let skins = tmop::skin::scan(&tmop::skin::default_skin_dirs());
         let skin = skins.get(&settings.popout.skin).cloned().unwrap_or_else(tmop::skin::Skin::classic);
+        let popout_size = tmop::ui::popout::desired_size(&skin);
+        popout_width = popout_size.x;
         viewport = viewport
             .with_title(format!("TMOP \u{2014} {}", skin.name))
-            .with_inner_size(tmop::ui::popout::desired_size(&skin))
+            .with_inner_size(popout_size)
             .with_decorations(false)
             .with_resizable(false)
             .with_always_on_top();
+    }
+    // Where and how large the window was (#203), unless a size is asked for or a screenshot is
+    // taken. A saved place that no screen shows any more is left to the system.
+    if size.is_none() && launch.shot.is_none() {
+        let restore = if popout_only {
+            placement::usable(settings.popout.position, popout_width)
+        } else {
+            if let Some(s) = settings.window.size.filter(|s| s[0] > 0.0 && s[1] > 0.0) {
+                viewport = viewport.with_inner_size(s);
+            }
+            placement::usable(settings.window.position, settings.window.size.map_or(1320.0, |s| s[0]))
+        };
+        if let Some(p) = &restore {
+            // The main window is created before any zoom applies.
+            viewport = viewport.with_position(placement::builder_position(p, 1.0));
+        }
+        // A maximized window is not moved onto the pixel: that would end the maximized state.
+        launch.restore = restore.filter(|_| !maximized);
     }
     // eframe derives the one OpenGL config of all windows from the main viewport's `transparent`;
     // the window's own flag is set in `window_builder`, which only shapes the window (#166).
