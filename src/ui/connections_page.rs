@@ -90,7 +90,8 @@ impl App {
         }
         let hi = trend.max().max(1.0);
         if spark_w >= 30.0 {
-            widgets::sparkline(&p.with_clip_rect(r), Rect::from_min_size(pos2(r.right() - 16.0 - spark_w, r.top() + 34.0), vec2(spark_w, 20.0)), &[(&trend, pal.text, (0.0, hi))], 0.0, false);
+            // Placed by the time of each sample of the system history it sums (#201).
+            widgets::sparkline_timed(&p.with_clip_rect(r), Rect::from_min_size(pos2(r.right() - 16.0 - spark_w, r.top() + 34.0), vec2(spark_w, 20.0)), &[(&trend, pal.text, (0.0, hi))], 0.0, false, fd.hist.sample_clock());
         }
 
         let mut y = area.top() + tiles_h + 14.0;
