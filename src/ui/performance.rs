@@ -12,7 +12,7 @@ use super::theme::{self, lighten, mix, with_alpha, Palette};
 use super::widgets::{self, draw_graph, Button, ButtonSize, Graph, GraphLine, Icon};
 use super::{App, Device, FrameData};
 use crate::docker::model::{Container, EngineStatus};
-use crate::metrics::{Clock, DiskDrive, GpuAdapter, GpuTempKind, Series, SOURCES};
+use crate::metrics::{Clock, DiskDrive, History, SampleStamps, GpuAdapter, GpuTempKind, Series, SOURCES};
 use crate::process::{format_bytes, format_rate};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Rect, Sense, Shape, Stroke};
 use super::widgets::ScrollArea029 as _;
@@ -55,8 +55,8 @@ pub struct PerfState {
     pub core_view: CoreView,
     /// CPU use over time of the app groups that were busy lately, keyed by image name.
     pub top_spark: HashMap<String, Series>,
-    /// Sampler generation the sparklines were last extended at.
-    spark_seq: u64,
+    /// When the sparkline samples were taken (#208): one ring for all of them.
+    top_times: SampleStamps,
     /// The GPU shown while they are separated; the first one when this one is gone.
     pub gpu_selected: Option<String>,
     /// The disk shown while they are separated; the first one when this one is gone.
@@ -214,7 +214,7 @@ impl App {
         }
         // Averaged and in the calm order the Summary's top consumers use, sparklines included.
         let groups = self.summary.steady.update(fd.snap.seq, app_groups(fd.rows, fd.show_self));
-        self.update_top_spark(&groups, fd.snap.seq);
+        self.update_top_spark(&groups, fd.hist, fd.snap.seq);
         let area = ui.max_rect();
         let list = Rect::from_min_size(area.min, vec2(LIST_W, area.height()));
         let detail = Rect::from_min_max(pos2(list.right() + GAP, area.top()), area.max);
@@ -284,13 +284,12 @@ impl App {
         }
     }
 
-    /// Extends the top-consumer sparklines once per sampler generation.
-    fn update_top_spark(&mut self, groups: &[AppGroup], seq: u64) {
-        if seq == self.perf.spark_seq {
+    /// Extends the top-consumer sparklines once per sampler generation, by sample `seq` of `hist`.
+    fn update_top_spark(&mut self, groups: &[AppGroup], hist: &History, seq: u64) {
+        let cap = self.spark_cap();
+        if !self.perf.top_times.take(hist, seq, cap) {
             return;
         }
-        self.perf.spark_seq = seq;
-        let cap = self.spark_cap();
         let live: HashSet<&str> = groups.iter().map(|g| g.key.as_str()).collect();
         self.perf.top_spark.retain(|k, _| live.contains(k.as_str()));
         for g in groups {
@@ -997,9 +996,10 @@ impl App {
 
         // Top CPU consumers.
         let right = if wide { Rect::from_min_size(pos2(x + lw + GAP, y), vec2(rw, h)) } else { Rect::from_min_size(pos2(x, y + h + GAP), vec2(rw, right_natural)) };
-        let secs = self.perf.top_spark.values().map(|s| s.values.len()).max().unwrap_or(0);
-        let tc = kit::section_card(&p, right, &pal, &format!("Top CPU consumers \u{b7} {}", span_text(samples_secs(secs, iv))), "");
         let cap = self.spark_cap();
+        let clock = self.perf.top_times.clock();
+        let samples = self.perf.top_spark.values().map(|s| s.values.len()).max().unwrap_or(0);
+        let tc = kit::section_card(&p, right, &pal, &format!("Top CPU consumers \u{b7} {}", span_text(top_secs(samples, cap, clock, iv))), "");
         let hi = order.iter().filter_map(|g| self.perf.top_spark.get(&g.key)).map(|s| s.max()).fold(5.0_f32, f32::max);
         for (i, g) in order.iter().enumerate() {
             let ry = tc.top() + i as f32 * 32.0;
@@ -1021,7 +1021,7 @@ impl App {
                 widgets::text_fit(&p, pos2(row.left(), cy), Align2::LEFT_CENTER, &g.name, theme::ui(13.0), pal.text_table(), name_w);
             }
             if let Some(series) = self.perf.top_spark.get(&g.key) {
-                spark_fixed(&p, spark, series, pal.accent, (0.0, hi), cap, 0.0, self.settings.graphs.smooth_curves);
+                spark_fixed(&p, spark, series, pal.accent, (0.0, hi), cap, 0.0, self.settings.graphs.smooth_curves, clock);
             }
             p.text(pos2(row.right(), cy), Align2::RIGHT_CENTER, cpu_text(g.cpu), theme::mono(12.0), pal.text_table());
             if resp.clicked() {
@@ -1341,9 +1341,9 @@ fn dl(p: &egui::Painter, pal: &Palette, x: f32, y: f32, w: f32, items: &[(String
 }
 
 /// A sparkline that keeps the time scale of a history of `cap` samples: a shorter series
-/// fills only the right part.
+/// fills only the right part. With `clock` the samples sit by their time (#208).
 #[allow(clippy::too_many_arguments)]
-fn spark_fixed(p: &egui::Painter, rect: Rect, s: &Series, color: Color32, range: (f32, f32), cap: usize, fill: f32, smooth: bool) {
+fn spark_fixed(p: &egui::Painter, rect: Rect, s: &Series, color: Color32, range: (f32, f32), cap: usize, fill: f32, smooth: bool, clock: Option<Clock<'_>>) {
     if s.values.len() < 2 {
         return;
     }
@@ -1356,6 +1356,7 @@ fn spark_fixed(p: &egui::Painter, rect: Rect, s: &Series, color: Color32, range:
     g.line_width = 1.4;
     g.fill = fill;
     (g.phase, g.glide) = widgets::spark_glide();
+    g.clock = clock;
     draw_graph(p, rect, &g);
 }
 
@@ -1381,6 +1382,16 @@ fn ago_secs(secs: f32) -> String {
 /// The time `samples` updates of `iv` cover (from the first to the last); `None` while paused.
 fn samples_secs(samples: usize, iv: Option<Duration>) -> Option<f32> {
     iv.map(|iv| samples.saturating_sub(1) as f32 * iv.as_secs_f32())
+}
+
+/// The time the top-consumer sparklines show, `samples` long at most on a scale of `cap` samples:
+/// from the oldest sample inside the scale to the newest, by the sample times where `clock`
+/// places them (#208), else counted in updates of `iv`.
+fn top_secs(samples: usize, cap: usize, clock: Option<Clock<'_>>, iv: Option<Duration>) -> Option<f32> {
+    match clock.filter(|c| c.covers(samples)) {
+        Some(c) if samples > 0 => Some(c.span(samples, cap.saturating_sub(1) as f32) as f32),
+        _ => samples_secs(samples, iv),
+    }
 }
 
 /// How long `secs` seconds of history are: "45 s", "16 min", "2.5 h" ("history" if unknown).
@@ -1629,7 +1640,7 @@ mod tests {
             legend_row(&p, &pal, 56.0, 240.0, &[("Total", pal.accent, false), ("Kernel", pal.text_faint, true)], text.as_deref(), 620.0);
             let facts = vec![("A".to_string(), "1".to_string()), ("B".to_string(), "2".to_string())];
             assert!(dl(&p, &pal, 20.0, 260.0, 600.0, &facts) > 0.0);
-            spark_fixed(&p, Rect::from_min_size(pos2(20.0, 340.0), vec2(84.0, 20.0)), &a, pal.accent, (0.0, 100.0), 60, 0.0, true);
+            spark_fixed(&p, Rect::from_min_size(pos2(20.0, 340.0), vec2(84.0, 20.0)), &a, pal.accent, (0.0, 100.0), 60, 0.0, true, None);
         });
         assert!(hovered, "the plot reads out the sample under the pointer");
     }
@@ -1757,6 +1768,43 @@ mod tests {
         assert_eq!(span_text(samples_secs(10_000, Some(s))), "2.8 h");
         assert_eq!(span_text(samples_secs(10, None)), "history");
         assert_eq!(ago(Some(s), 185), "\u{2212}3:05");
+    }
+
+    /// "Top CPU consumers · N": by the sample times (#208). Evenly spaced, the same as counting
+    /// samples; after a change of interval, the real time; a gap counts as the time it lasted;
+    /// only what fits the scale of `cap` samples counts.
+    #[test]
+    fn top_consumer_spans_follow_the_sample_times() {
+        use crate::metrics::{History, SampleStamps, Snapshot};
+        let stamps = |times: &[(f64, f32)], cap: usize| {
+            let mut h = History::new(64);
+            let mut s = SampleStamps::default();
+            for (k, (t, iv)) in times.iter().enumerate() {
+                h.push_at(&Snapshot::default(), *t, Some(Duration::from_secs_f32(*iv)));
+                assert!(s.take(&h, k as u64 + 1, cap));
+            }
+            s
+        };
+        let (one, two) = (Some(Duration::from_secs(1)), Some(Duration::from_secs(2)));
+        let even = stamps(&(0..61).map(|i| (i as f64, 1.0)).collect::<Vec<_>>(), 60);
+        for n in [0, 1, 2, 30, 60] {
+            assert_eq!(top_secs(n, 60, even.clock(), one), samples_secs(n, one), "{n} samples");
+        }
+        assert_eq!(span_text(top_secs(60, 60, even.clock(), one)), "59 s");
+        // 40 samples at 1 s, then 5 at 2 s (low-power mode): 49 s back, not 44 updates of 2 s.
+        let mixed: Vec<_> = (0..40).map(|i| (i as f64, 1.0)).chain((1..=5).map(|i| (39.0 + 2.0 * i as f64, 2.0))).collect();
+        let s = stamps(&mixed, 60);
+        assert_eq!(top_secs(45, 60, s.clock(), two), Some(49.0));
+        assert_eq!(samples_secs(45, two), Some(88.0), "what the label said before");
+        // At 2 s the scale holds 30 samples (58 s): the older 1 s samples beyond it do not count.
+        let s = stamps(&mixed, 30);
+        assert_eq!(top_secs(30, 30, s.clock(), two), Some(34.0));
+        // A pause of 100 s: the label says how far back the oldest sample shown is.
+        let s = stamps(&[(0.0, 1.0), (1.0, 1.0), (101.0, 1.0), (102.0, 1.0)], 200);
+        assert_eq!(top_secs(4, 200, s.clock(), one), Some(102.0));
+        // Without stamps, the old count.
+        assert_eq!(top_secs(10, 60, None, None), None);
+        assert_eq!(top_secs(10, 60, None, one), Some(9.0));
     }
 
     #[test]

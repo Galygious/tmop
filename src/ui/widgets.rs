@@ -2217,6 +2217,101 @@ mod tests {
         assert_eq!(trace_runs(&long, Some(c), &axis, 0.0, 0.0, |v| v), trace_runs(&long, None, &axis, 0.0, 0.0, |v| v));
     }
 
+    /// Rings the UI keeps itself (#208), `cap` samples long, extended from a history sampled at
+    /// `times`: sample `k` is snapshot generation `k + 1`; the rings are extended only at the
+    /// generations `taken` accepts (the page was drawn). `rings` rings start at once; one more,
+    /// `late`, starts at the generation given. Values: the sample's index.
+    fn followed(cap: usize, times: &[(f64, Option<Duration>)], taken: impl Fn(u64) -> bool, late: u64) -> (History, crate::metrics::SampleStamps, Series, Series) {
+        let mut h = History::new(64);
+        let mut stamps = crate::metrics::SampleStamps::default();
+        let (mut ring, mut late_ring) = (Series::new(cap), Series::new(cap));
+        for (k, (t, iv)) in times.iter().enumerate() {
+            h.push_at(&Snapshot::default(), *t, *iv);
+            let seq = k as u64 + 1;
+            // A frame or two per sample: the second sees the same generation and adds nothing.
+            for _ in 0..2 {
+                if taken(seq) && stamps.take(&h, seq, cap) {
+                    ring.push(k as f32);
+                    if seq >= late {
+                        late_ring.push(k as f32);
+                    }
+                }
+            }
+        }
+        (h, stamps, ring, late_ring)
+    }
+
+    /// Evenly spaced samples in rings timed by their own stamps (per-process trends, top CPU
+    /// consumers; #208) land exactly where they did when one sample was one update: the same
+    /// points bit for bit, with and without glide offsets and compressed time, after the rings
+    /// wrapped, and for a ring that started later (a process that appeared).
+    #[test]
+    fn followed_rings_keep_their_old_positions_when_evenly_spaced() {
+        for (step, count, cap) in [(1.0_f64, 30, 60), (1.0, 100, 60), (0.5, 90, 60), (0.25, 200, 60), (2.0, 40, 30)] {
+            let iv = Some(Duration::from_secs_f64(step));
+            let times: Vec<_> = (0..count).map(|i| (500.0 + i as f64 * step, iv)).collect();
+            let (_, stamps, ring, late) = followed(cap, &times, |_| true, count as u64 - 7);
+            let clock = stamps.clock();
+            assert!(clock.is_some_and(|c| c.covers(ring.values.len()) && c.step() == step as f32));
+            assert_eq!(late.values.len(), 8);
+            for regions in [1, 4] {
+                // A trend column: 84 px over 60 samples.
+                let axis = TimeAxis::new(84.0, 84.0, 84.0 / (cap - 1) as f32, regions);
+                for offset in [0.0, 0.3, -0.7] {
+                    for s in [&ring, &late] {
+                        assert_eq!(trace_runs(s, None, &axis, offset, 0.0, |v| v), trace_runs(s, clock, &axis, offset, 0.0, |v| v), "step {step}, {count} samples, regions {regions}, offset {offset}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The whole draw of such a sparkline, glide included, paints the same shapes with the
+    /// stamps as without them while the samples are evenly spaced.
+    #[test]
+    fn followed_rings_draw_the_same_shapes_when_evenly_spaced() {
+        let one = Some(Duration::from_secs(1));
+        let times: Vec<_> = (0..75).map(|i| (3.0 + i as f64, one)).collect();
+        let (_, stamps, ring, _) = followed(60, &times, |_| true, 1);
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(84.0, 24.0));
+        let shapes = |clock: Option<Clock<'_>>, phase: f32, glide: bool| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |root| {
+                let p = egui::Painter::new(root.ctx().clone(), egui::LayerId::background(), rect.expand(4.0));
+                let mut g = Graph::new(vec![GraphLine { series: &ring, color: Color32::WHITE, range: (0.0, 80.0) }]);
+                (g.px_per_update, g.bloom, g.markers, g.line_width, g.fill, g.phase, g.glide, g.clock) = (84.0 / 59.0, 0.0, false, 1.4, 0.16, phase, glide, clock);
+                draw_graph(&p, rect, &g);
+            });
+            out.textures_delta.clear();
+            out.shapes
+        };
+        for (phase, glide) in [(0.0, false), (0.4, true), (0.9, true)] {
+            let old = shapes(None, phase, glide);
+            assert!(!old.is_empty());
+            assert!(old == shapes(stamps.clock(), phase, glide), "phase {phase}, glide {glide}");
+        }
+    }
+
+    /// Mixed intervals and a stretch the rings were not extended in (another page was open):
+    /// the samples sit by their time, and the trace breaks where the rings have no values.
+    #[test]
+    fn followed_rings_place_mixed_intervals_and_gaps_by_time() {
+        let (one, two) = (Some(Duration::from_secs(1)), Some(Duration::from_secs(2)));
+        // 1 s sampling, then 2 s (low-power mode).
+        let (_, stamps, ring, late) = followed(60, &[(0.0, one), (1.0, one), (2.0, one), (4.0, two), (6.0, two)], |_| true, 4);
+        let axis = TimeAxis::new(100.0, 100.0, 10.0, 1);
+        assert_eq!(xs(&trace_runs(&ring, stamps.clock(), &axis, 0.0, 0.0, |v| v)), vec![vec![100.0, 90.0, 80.0, 75.0, 70.0]]);
+        assert_eq!(xs(&trace_runs(&late, stamps.clock(), &axis, 0.0, 0.0, |v| v)), vec![vec![100.0, 90.0]]);
+        // The rings were not extended at samples 4 to 9 (another page): a gap of 7 s, not a line.
+        let times: Vec<_> = (0..12).map(|i| (i as f64, one)).collect();
+        let (_, stamps, ring, _) = followed(60, &times, |seq| !(4..=9).contains(&seq), 1);
+        assert_eq!(ring.values.iter().copied().collect::<Vec<_>>(), vec![0.0, 1.0, 2.0, 9.0, 10.0, 11.0]);
+        assert_eq!(xs(&trace_runs(&ring, stamps.clock(), &axis, 0.0, 0.0, |v| v)), vec![vec![100.0, 90.0, 80.0], vec![10.0, 0.0, -10.0]]);
+        // A pause of the history itself is a gap too, as in the history's own graphs.
+        let (_, stamps, ring, _) = followed(60, &[(0.0, one), (1.0, one), (2.0, one), (12.0, one), (13.0, one)], |_| true, 1);
+        assert_eq!(xs(&trace_runs(&ring, stamps.clock(), &axis, 0.0, 0.0, |v| v)), vec![vec![100.0, 90.0], vec![-10.0]]);
+    }
+
     #[test]
     fn hex_colours_are_read_leniently_and_strictly() {
         let teal = Color32::from_rgb(0x5E, 0xEA, 0xD4);
