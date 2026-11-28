@@ -387,13 +387,15 @@ On one Windows desktop (no battery), TMOP's own CPU use fell from roughly 5-9 % 
 about 1 %. These are rough figures from two 30-second runs per page, not a promise for your
 computer. The battery option has been tested by unit tests only, not on a real laptop.
 
-The system graphs (Summary, Performance, Power, the popout, the history strip on the Processes
-page and the network trend on the Connections page), the per-process CPU and memory trends on
-the Processes page and the top CPU consumer sparklines on the Performance page know when each
-sample was taken, so a change of the sampling rate (this mode, the notification area, a new
-update speed) keeps their time labels right and their older samples in the right place. A pause
-shows as a gap in the trace; so does time in which the per-process trends and top consumer
-sparklines were not extended because their page was not shown. The graph scale stays a number
+The system graphs (Summary, Performance, Power, the popout, the screensaver, the history strip
+on the Processes page and the network trend on the Connections page), the per-process CPU and
+memory trends and the resource graphs of the selected process on the Processes page, and the
+top CPU consumer sparklines on the Performance page know when each sample was taken, so a
+change of the sampling rate (this mode, the notification area, a new update speed) keeps their
+time labels right and their older samples in the right place. A pause shows as a gap in the
+trace; so does time in which the per-process trends, the selected process's graphs and the top
+consumer sparklines were not extended because their page was not shown. The CPU trends on the
+Users page still place one sample per update. The graph scale stays a number
 of pixels per update, so after a change of rate the graphs cover a longer or shorter time.
 
 Separately, and without a setting, pages that show no moving graph redraw only when something

@@ -111,7 +111,8 @@ pub struct ProcState {
     pub sel_mem: Option<Series>,
     pub sel_disk: Option<Series>,
     pub sel_gpu: Option<Series>,
-    pub sel_seq: u64,
+    /// When those samples were taken (#210): one ring for all four, started anew with them.
+    sel_times: SampleStamps,
     /// CPU and memory trend of every process, one sample per snapshot. An exited process still
     /// listed reads NaN (no data) from then on, so every trend ends at the newest sample.
     pub spark: HashMap<(u32, i64), (Series, Series)>,
@@ -393,6 +394,41 @@ fn update_trends(spark: &mut HashMap<(u32, i64), (Series, Series)>, times: &mut 
     }
     let keep: HashSet<(u32, i64)> = shown.iter().map(|r| (r.pid, r.create_time)).collect();
     spark.retain(|k, _| keep.contains(k));
+    true
+}
+
+/// Samples of the selected process the details view keeps.
+const SEL_LEN: usize = 240;
+
+/// Extends the history of the selected process `r` (`None`: none selected, or it is gone) by
+/// sample `seq` of `hist`, once per sample, with one stamp for all four rings (#210). This runs
+/// on every frame of the Processes page, details view open or not. Another process starts with
+/// empty rings and no stamps; a stretch it was not followed in (another page was open, the
+/// window was hidden) is a gap by the rule of [`SampleStamps::take`]. False when nothing was
+/// added.
+fn follow_selection(proc: &mut ProcState, hist: &History, seq: u64, r: Option<&ProcessRow>) -> bool {
+    let Some(r) = r else {
+        proc.sel_key = None;
+        return false;
+    };
+    let key = (r.pid, r.create_time);
+    if proc.sel_key != Some(key) {
+        proc.sel_key = Some(key);
+        proc.sel_cpu = Some(Series::new(SEL_LEN));
+        proc.sel_mem = Some(Series::new(SEL_LEN));
+        proc.sel_disk = Some(Series::new(SEL_LEN));
+        proc.sel_gpu = Some(Series::new(SEL_LEN));
+        proc.sel_times = SampleStamps::new(SEL_LEN);
+    }
+    if !proc.sel_times.take(hist, seq, SEL_LEN) {
+        return false;
+    }
+    let values = [r.cpu_pct, r.private_working_set as f32, (r.read_bps + r.write_bps) as f32, r.gpu_pct];
+    for (s, v) in [&mut proc.sel_cpu, &mut proc.sel_mem, &mut proc.sel_disk, &mut proc.sel_gpu].into_iter().zip(values) {
+        if let Some(s) = s.as_mut() {
+            s.push(v);
+        }
+    }
     true
 }
 
@@ -685,6 +721,18 @@ fn trend_span(clock: Option<Clock<'_>>, iv: Option<Duration>) -> String {
     samples_text(SPARK_LEN, clock.map(|c| Duration::from_secs_f32(c.step())).or(iv))
 }
 
+/// The time the detail sparklines of the selected process show ("Resources · last 1m", #210):
+/// the samples of `s` a sparkline `width` px wide shows, each counted as one update as before,
+/// so from the oldest of them to the newest plus one update. By the sample times where `clock`
+/// places them, else in updates of `iv` (a sample count while paused).
+fn sel_span(width: f32, s: Option<&Series>, clock: Option<Clock<'_>>, iv: Option<Duration>) -> String {
+    let n = s.map_or(0, |s| s.values.len());
+    match (s, clock.filter(|c| n > 0 && c.covers(n))) {
+        (Some(s), Some(c)) => span_text(widgets::spark_secs(width, s, Some(c), None).unwrap_or(0.0) + c.step()),
+        _ => samples_text(s.map_or(0, |s| widgets::spark_visible(width, s.values.len(), s.capacity)).max(1), iv),
+    }
+}
+
 fn split_unit(s: &str) -> (&str, &str) {
     s.split_once(' ').unwrap_or((s, ""))
 }
@@ -845,28 +893,8 @@ impl App {
 
     /// History of the selected process for the details view.
     fn track_selection(&mut self, fd: &FrameData<'_>) {
-        let Some(r) = self.selected.and_then(|k| fd.rows.iter().find(|r| (r.pid, r.create_time) == k)) else {
-            self.proc.sel_key = None;
-            return;
-        };
-        let key = (r.pid, r.create_time);
-        if self.proc.sel_key != Some(key) {
-            self.proc.sel_key = Some(key);
-            self.proc.sel_cpu = Some(Series::new(240));
-            self.proc.sel_mem = Some(Series::new(240));
-            self.proc.sel_disk = Some(Series::new(240));
-            self.proc.sel_gpu = Some(Series::new(240));
-            self.proc.sel_seq = 0;
-        }
-        if self.proc.sel_seq != fd.snap.seq {
-            self.proc.sel_seq = fd.snap.seq;
-            let values = [r.cpu_pct, r.private_working_set as f32, (r.read_bps + r.write_bps) as f32, r.gpu_pct];
-            for (s, v) in [&mut self.proc.sel_cpu, &mut self.proc.sel_mem, &mut self.proc.sel_disk, &mut self.proc.sel_gpu].into_iter().zip(values) {
-                if let Some(s) = s.as_mut() {
-                    s.push(v);
-                }
-            }
-        }
+        let r = self.selected.and_then(|k| fd.rows.iter().find(|r| (r.pid, r.create_time) == k));
+        follow_selection(&mut self.proc, fd.hist, fd.snap.seq, r);
     }
 
     pub fn processes_page(&mut self, ui: &mut egui::Ui, fd: &FrameData<'_>) {
@@ -1549,8 +1577,9 @@ impl App {
                 let res = Rect::from_min_size(main.min, vec2(main_w, res_h));
                 // What a column's sparkline (a quarter of the card's inner width) shows of the history.
                 let spark_w = (main_w - 44.0 - 3.0 * 20.0) / 4.0;
-                let n = self.proc.sel_cpu.as_ref().map(|s| widgets::spark_visible(spark_w, s.values.len(), s.capacity)).unwrap_or(0);
-                let inner = kit::section_card(&p, res, &pal, &format!("Resources \u{b7} last {}", samples_text(n.max(1), interval)), "");
+                // Placed by the time of each sample (#210), as is the span in the title.
+                let sel_clock = self.proc.sel_times.clock();
+                let inner = kit::section_card(&p, res, &pal, &format!("Resources \u{b7} last {}", sel_span(spark_w, self.proc.sel_cpu.as_ref(), sel_clock, interval)), "");
                 let cols = kit::hsplit(inner, &[1.0; 4], 20.0);
                 let cpu_txt = format!("{:.1}", self.shown_cpu(r.cpu_pct, logical));
                 let mem_txt = format_bytes(r.private_working_set as f64);
@@ -1571,7 +1600,7 @@ impl App {
                     let vr = p.text(pos2(rc.left(), rc.top() + 20.0), Align2::LEFT_TOP, value, theme::light(26.0), pal.text);
                     p.text(pos2(vr.right() + 3.0, vr.bottom() - 5.0), Align2::LEFT_BOTTOM, if unit.is_empty() { "" } else { unit }, theme::ui(14.0), pal.text_faint);
                     if let Some(s) = series {
-                        widgets::sparkline(&p, Rect::from_min_size(pos2(rc.left(), rc.top() + 58.0), vec2(rc.width(), 36.0)), &[(s, color, range)], 0.12, false);
+                        widgets::sparkline_timed(&p, Rect::from_min_size(pos2(rc.left(), rc.top() + 58.0), vec2(rc.width(), 36.0)), &[(s, color, range)], 0.12, false, sel_clock);
                     }
                 }
 
@@ -3092,6 +3121,155 @@ mod tests {
         assert_eq!(ago_text(30), "30 s ago");
         assert_eq!(ago_text(5 * 3600 + 2 * 60), "5 h 02 m ago");
         assert_eq!(ago_text(3 * 86_400 + 4 * 3600), "3 d 4 h ago");
+    }
+
+    /// Follows the selected process `r` (none: `None`) at a new sample of `hist` taken at `t`
+    /// with interval `iv`, snapshot generation `*seq`, when `drawn` (the Processes page was
+    /// shown); twice, as two frames can see one generation.
+    fn sel_sample(proc: &mut ProcState, hist: &mut crate::metrics::History, seq: &mut u64, t: f64, iv: Option<Duration>, r: Option<&ProcessRow>, drawn: bool) {
+        *seq += 1;
+        hist.push_at(&crate::metrics::Snapshot::default(), t, iv);
+        if drawn {
+            let first = follow_selection(proc, hist, *seq, r);
+            assert!(!follow_selection(proc, hist, *seq, r), "once per sample");
+            assert_eq!(first, r.is_some());
+        }
+    }
+
+    fn sel_values(s: &Option<Series>) -> Vec<f32> {
+        s.as_ref().map(|s| s.values.iter().copied().collect()).unwrap_or_default()
+    }
+
+    /// Evenly spaced samples of the selected process (#210) are drawn exactly as before the
+    /// stamps: the detail sparklines paint the same shapes with the clock as the old untimed
+    /// sparkline, at several widths and intervals, after the rings wrapped too, and the
+    /// "Resources · last …" title reads as it did.
+    #[test]
+    fn selected_process_graphs_draw_as_before_when_evenly_spaced() {
+        let ctx = egui::Context::default();
+        for (step, count) in [(1.0_f64, 30usize), (1.0, 300), (0.5, 120), (0.25, 400), (2.0, 75)] {
+            let iv = Some(Duration::from_secs_f64(step));
+            let mut hist = crate::metrics::History::new(64);
+            let mut proc = ProcState::default();
+            let mut seq = 0;
+            let mut r = row(7, 1, 70, "app.exe");
+            for k in 0..count {
+                r.cpu_pct = ((k * 37) % 23) as f32;
+                r.private_working_set = 1_000_000 + ((k * 13) % 7) as u64 * 4096;
+                r.read_bps = ((k * 11) % 5) as f64 * 1e5;
+                r.gpu_pct = (k % 3) as f32;
+                sel_sample(&mut proc, &mut hist, &mut seq, 100.0 + k as f64 * step, iv, Some(&r), true);
+            }
+            let clock = proc.sel_times.clock();
+            let cpu = proc.sel_cpu.as_ref().expect("followed");
+            assert_eq!(cpu.values.len(), count.min(SEL_LEN));
+            assert!(clock.is_some_and(|c| c.covers(cpu.values.len()) && c.step() == step as f32));
+            for width in [60.0, 149.0, 300.0] {
+                let old_title = samples_text(widgets::spark_visible(width, cpu.values.len(), cpu.capacity).max(1), iv);
+                assert_eq!(sel_span(width, Some(cpu), clock, iv), old_title, "step {step}, {count} samples, {width} px");
+                let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(width, 36.0));
+                for (s, range) in [(&proc.sel_cpu, (0.0, 30.0)), (&proc.sel_mem, auto_range(proc.sel_mem.as_ref().unwrap(), 1.0)), (&proc.sel_disk, (0.0, 5e5)), (&proc.sel_gpu, (0.0, 5.0))] {
+                    let s = s.as_ref().unwrap();
+                    // The glide, smooth, plain and neutral flags the sparklines read are global, but
+                    // only a frame of the real app (`App::update_inner`) sets them and no test runs
+                    // one, so both draws see the same flags even with tests running in parallel.
+                    let draw = |timed: bool| {
+                        let mut out = ctx.run_ui(egui::RawInput::default(), |root| {
+                            let p = egui::Painter::new(root.ctx().clone(), egui::LayerId::background(), rect.expand(4.0));
+                            if timed {
+                                widgets::sparkline_timed(&p, rect, &[(s, Color32::WHITE, range)], 0.12, false, clock);
+                            } else {
+                                widgets::sparkline(&p, rect, &[(s, Color32::WHITE, range)], 0.12, false);
+                            }
+                        });
+                        out.textures_delta.clear();
+                        out.shapes
+                    };
+                    let old = draw(false);
+                    assert!(!old.is_empty());
+                    assert!(old == draw(true), "step {step}, {count} samples, {width} px");
+                }
+            }
+        }
+    }
+
+    /// Mixed intervals, a stretch the selected process was not followed in (another page was
+    /// open) and a pause: the samples sit by their time, the trace breaks at the gaps, and the
+    /// title counts the time they cover instead of samples times the current interval.
+    #[test]
+    fn selected_process_rings_place_mixed_intervals_and_gaps_by_time() {
+        let (one, two) = (Some(Duration::from_secs(1)), Some(Duration::from_secs(2)));
+        let mut hist = crate::metrics::History::new(64);
+        let mut proc = ProcState::default();
+        let mut seq = 0;
+        let mut r = row(7, 1, 70, "app.exe");
+        // 1 s sampling, then 2 s (low-power mode).
+        for (k, (t, iv)) in [(0.0, one), (1.0, one), (2.0, one), (4.0, two), (6.0, two)].into_iter().enumerate() {
+            r.cpu_pct = k as f32;
+            sel_sample(&mut proc, &mut hist, &mut seq, t, iv, Some(&r), true);
+        }
+        let ages: Vec<_> = proc.sel_times.clock().expect("a clock").ages().collect();
+        assert_eq!(ages, vec![(0.0, false), (1.0, false), (2.0, false), (2.5, false), (3.0, false)]);
+        // From 0 s to 6 s plus one update of 2 s; five samples at 2 s would say 10 s.
+        assert_eq!(sel_span(300.0, proc.sel_cpu.as_ref(), proc.sel_times.clock(), two), "8s");
+        // Five samples while another page was open, then the Processes page again.
+        for t in [8.0, 10.0, 12.0, 14.0, 16.0] {
+            sel_sample(&mut proc, &mut hist, &mut seq, t, two, Some(&r), false);
+        }
+        r.cpu_pct = 9.0;
+        sel_sample(&mut proc, &mut hist, &mut seq, 18.0, two, Some(&r), true);
+        assert_eq!(sel_values(&proc.sel_cpu), vec![0.0, 1.0, 2.0, 3.0, 4.0, 9.0]);
+        for s in [&proc.sel_mem, &proc.sel_disk, &proc.sel_gpu] {
+            assert_eq!(sel_values(s).len(), 6, "all four rings line up with the stamps");
+        }
+        let ages: Vec<_> = proc.sel_times.clock().expect("a clock").ages().collect();
+        assert_eq!(ages[..2], [(0.0, true), (6.0, false)], "a gap, not a line across the 12 s");
+        assert_eq!(sel_span(300.0, proc.sel_cpu.as_ref(), proc.sel_times.clock(), two), "20s");
+        // A pause of the history itself (a refresh while paused) is a gap too; the title keeps
+        // the step sampled at before instead of falling back to a sample count.
+        sel_sample(&mut proc, &mut hist, &mut seq, 30.0, None, Some(&r), true);
+        let ages: Vec<_> = proc.sel_times.clock().expect("a clock").ages().collect();
+        assert_eq!(ages[0], (0.0, true));
+        assert_eq!(sel_span(300.0, proc.sel_cpu.as_ref(), proc.sel_times.clock(), None), "32s");
+        // A narrow sparkline shows only the newest samples, and so does its title.
+        assert_eq!(sel_span(1.0, proc.sel_cpu.as_ref(), proc.sel_times.clock(), None), "2s");
+    }
+
+    /// Another selected process starts with empty rings and no stamps, so nothing of the one
+    /// before is drawn against its times; neither is anything from before it was deselected.
+    #[test]
+    fn a_new_selection_starts_empty_rings() {
+        let one = Some(Duration::from_secs(1));
+        let mut hist = crate::metrics::History::new(64);
+        let mut proc = ProcState::default();
+        let mut seq = 0;
+        let (mut a, mut b) = (row(7, 1, 70, "a.exe"), row(8, 1, 80, "b.exe"));
+        a.cpu_pct = 1.0;
+        b.cpu_pct = 2.0;
+        assert_eq!(sel_span(149.0, None, proc.sel_times.clock(), one), "1s");
+        for t in 0..5 {
+            sel_sample(&mut proc, &mut hist, &mut seq, t as f64, one, Some(&a), true);
+        }
+        assert_eq!(sel_values(&proc.sel_cpu), vec![1.0; 5]);
+        // Selecting `b` while another page is open, then showing the Processes page.
+        sel_sample(&mut proc, &mut hist, &mut seq, 5.0, one, Some(&b), false);
+        sel_sample(&mut proc, &mut hist, &mut seq, 6.0, one, Some(&b), true);
+        assert_eq!(proc.sel_key, Some((8, 80)));
+        assert_eq!(sel_values(&proc.sel_cpu), vec![2.0]);
+        for s in [&proc.sel_mem, &proc.sel_disk, &proc.sel_gpu] {
+            assert_eq!(sel_values(s).len(), 1);
+        }
+        let ages: Vec<_> = proc.sel_times.clock().expect("a clock").ages().collect();
+        assert_eq!(ages, vec![(0.0, false)], "no stamps of `a`, and no gap before the first");
+        sel_sample(&mut proc, &mut hist, &mut seq, 7.0, one, Some(&b), true);
+        assert_eq!(proc.sel_times.clock().expect("a clock").ages().collect::<Vec<_>>(), vec![(0.0, false), (1.0, false)]);
+        assert_eq!(sel_span(149.0, proc.sel_cpu.as_ref(), proc.sel_times.clock(), one), "2s");
+        // Deselected (or gone) for a while, then selected again: a fresh start, not a gap.
+        sel_sample(&mut proc, &mut hist, &mut seq, 8.0, one, None, true);
+        assert_eq!(proc.sel_key, None);
+        sel_sample(&mut proc, &mut hist, &mut seq, 9.0, one, Some(&b), true);
+        assert_eq!(sel_values(&proc.sel_cpu), vec![2.0]);
+        assert_eq!(proc.sel_times.clock().expect("a clock").ages().collect::<Vec<_>>(), vec![(0.0, false)]);
     }
 
     #[test]
