@@ -119,7 +119,7 @@ fn data_dir(overrides: &Overrides) -> PathBuf {
 
 /// The `engineDataDir` string from settings.json text; empty when absent or unreadable.
 fn engine_data_dir_setting(text: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(text)
+    serde_json::from_str::<serde_json::Value>(text.strip_prefix('\u{feff}').unwrap_or(text))
         .ok()
         .and_then(|v| v.get("engineDataDir")?.as_str().map(str::to_owned))
         .unwrap_or_default()
@@ -658,6 +658,13 @@ mod tests {
     use tokio::net::windows::named_pipe::ClientOptions;
 
     const RESP: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK";
+
+    #[test]
+    fn data_dir_setting_ignores_a_leading_bom() {
+        let text = r#"{"engineDataDir":"D:\\engine"}"#;
+        assert_eq!(engine_data_dir_setting(&format!("\u{feff}{text}")), engine_data_dir_setting(text));
+        assert_eq!(engine_data_dir_setting(text), r"D:\engine");
+    }
 
     #[test]
     fn object_names_follow_the_pipe() {
