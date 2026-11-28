@@ -20,10 +20,18 @@ use eframe::egui::{pos2, Pos2, ViewportInfo};
 pub const SETTLE: f64 = 0.5;
 
 /// The position to give `ViewportBuilder::with_position`: the saved pixels in points at the
-/// saved scale.
-pub fn builder_position(saved: &WindowPos) -> Pos2 {
+/// saved scale. egui-winit turns the builder's points into pixels with the window's scale times
+/// `zoom` (the context's `zoom_factor`; 1 when the main window is created), so it is divided out.
+pub fn builder_position(saved: &WindowPos, zoom: f32) -> Pos2 {
     let scale = if saved.scale > 0.0 { saved.scale } else { 1.0 };
-    pos2(saved.x as f32 / scale, saved.y as f32 / scale)
+    let zoom = if zoom > 0.0 { zoom } else { 1.0 };
+    pos2(saved.x as f32 / (scale * zoom), saved.y as f32 / (scale * zoom))
+}
+
+/// The monitor's own pixels per point, without egui's zoom (Ctrl+Plus/Minus), which is not
+/// remembered: a saved position and size must not depend on it.
+fn native_scale(info: &ViewportInfo, pixels_per_point: f32) -> f32 {
+    info.native_pixels_per_point.filter(|s| *s > 0.0).unwrap_or(pixels_per_point)
 }
 
 /// The `ViewportCommand::OuterPosition` that puts the window on `saved`'s pixel, at the window's
@@ -39,22 +47,24 @@ fn normal(info: &ViewportInfo) -> bool {
 }
 
 /// The window's position now, in the frame of reference of [`WindowPos`]. egui's `outer_rect` is
-/// the frame in pixels divided by `pixels_per_point`, so multiplying gives the pixels back.
+/// the frame in pixels divided by `pixels_per_point`, so multiplying gives the pixels back. The
+/// scale saved with it is the monitor's, without egui's zoom.
 pub fn current_position(info: &ViewportInfo, pixels_per_point: f32) -> Option<WindowPos> {
     if !normal(info) || pixels_per_point <= 0.0 {
         return None;
     }
     let min = info.outer_rect?.min;
-    Some(WindowPos { x: (min.x * pixels_per_point).round() as i32, y: (min.y * pixels_per_point).round() as i32, scale: pixels_per_point })
+    Some(WindowPos { x: (min.x * pixels_per_point).round() as i32, y: (min.y * pixels_per_point).round() as i32, scale: native_scale(info, pixels_per_point) })
 }
 
-/// The window's inner size now, in points (rounded to hundredths, which keeps the file tidy and
-/// still gives the same pixels back at any scale).
-pub fn current_size(info: &ViewportInfo) -> Option<[f32; 2]> {
-    if !normal(info) {
+/// The window's inner size now, in points at zoom 1 (what `ViewportBuilder::with_inner_size`
+/// takes when the main window is created; egui's `inner_rect` is in zoomed points), rounded to
+/// hundredths, which keeps the file tidy and still gives the same pixels back at any scale.
+pub fn current_size(info: &ViewportInfo, pixels_per_point: f32) -> Option<[f32; 2]> {
+    if !normal(info) || pixels_per_point <= 0.0 {
         return None;
     }
-    let size = info.inner_rect?.size();
+    let size = info.inner_rect?.size() * (pixels_per_point / native_scale(info, pixels_per_point));
     let round = |v: f32| (v * 100.0).round() / 100.0;
     Some([round(size.x), round(size.y)])
 }
@@ -111,11 +121,11 @@ impl Placement {
                 if (now.x - saved.x).abs() > 1 || (now.y - saved.y).abs() > 1 {
                     return Frame { move_to: Some(command_position(&saved, pixels_per_point)), ..Default::default() };
                 }
-            } else {
-                return Frame::default();
             }
+            // Else no position yet (minimized, or a system that does not report one): it is
+            // checked on a later frame, and the size still counts meanwhile.
         }
-        Frame { move_to: None, position: self.pos.observe(now, time), size: self.size.observe(current_size(info), time) }
+        Frame { move_to: None, position: self.pos.observe(now, time), size: self.size.observe(current_size(info, pixels_per_point), time) }
     }
 
     /// The last position and size seen, settled or not (for the last save at exit).
@@ -225,7 +235,7 @@ mod tests {
                 let saved = current_position(&shown, scale).unwrap();
                 assert_eq!((saved.x, saved.y), px, "scale {scale}");
                 // winit turns the builder's points back into pixels with the window's scale.
-                let p = builder_position(&saved);
+                let p = builder_position(&saved, 1.0);
                 assert_eq!(((p.x * scale).round() as i32, (p.y * scale).round() as i32), px, "scale {scale}");
                 let back = current_position(&info(p, [1320.0, 860.0]), scale).unwrap();
                 assert_eq!(back, saved, "a second cycle changes nothing");
@@ -235,8 +245,8 @@ mod tests {
 
     #[test]
     fn size_is_the_inner_size_in_points() {
-        assert_eq!(current_size(&info(pos2(10.0, 10.0), [1320.0, 860.0])), Some([1320.0, 860.0]));
-        assert_eq!(current_size(&info(pos2(10.0, 10.0), [667.3333, 500.0])), Some([667.33, 500.0]));
+        assert_eq!(current_size(&info(pos2(10.0, 10.0), [1320.0, 860.0]), 1.0), Some([1320.0, 860.0]));
+        assert_eq!(current_size(&info(pos2(10.0, 10.0), [667.3333, 500.0]), 1.0), Some([667.33, 500.0]));
         // 1001 px at 150 %: the rounded points still give 1001 px back.
         assert_eq!((667.33_f32 * 1.5).round(), 1001.0);
     }
@@ -245,7 +255,7 @@ mod tests {
     fn only_the_normal_state_counts() {
         let mut i = info(pos2(10.0, 10.0), [800.0, 600.0]);
         i.maximized = Some(true);
-        assert_eq!((current_position(&i, 1.0), current_size(&i)), (None, None));
+        assert_eq!((current_position(&i, 1.0), current_size(&i, 1.0)), (None, None));
         let mut i = info(pos2(10.0, 10.0), [800.0, 600.0]);
         i.minimized = Some(true);
         assert_eq!(current_position(&i, 1.0), None);
@@ -311,6 +321,42 @@ mod tests {
 
     #[test]
     fn builder_position_survives_a_missing_scale() {
-        assert_eq!(builder_position(&WindowPos { x: 50, y: 60, scale: 0.0 }), pos2(50.0, 60.0));
+        assert_eq!(builder_position(&WindowPos { x: 50, y: 60, scale: 0.0 }, 1.0), pos2(50.0, 60.0));
+    }
+
+    /// egui's zoom (Ctrl+Plus) is not remembered, so the next start runs at zoom 1. A size or a
+    /// scale saved with the zoom in it would open the window smaller (or larger) by the zoom on
+    /// every start.
+    #[test]
+    fn the_zoom_does_not_change_what_is_saved() {
+        // A 125 % monitor zoomed to 120 %: 1.5 pixels per point. Frame at (300, 200) px, inner
+        // size 1200x900 px, which egui reports as 800x600 points.
+        let (native, zoom) = (1.25_f32, 1.2_f32);
+        let ppp = native * zoom;
+        let mut shown = info(pos2(300.0 / ppp, 200.0 / ppp), [1200.0 / ppp, 900.0 / ppp]);
+        shown.native_pixels_per_point = Some(native);
+        let pos = current_position(&shown, ppp).unwrap();
+        assert_eq!(pos, WindowPos { x: 300, y: 200, scale: native });
+        let size = current_size(&shown, ppp).unwrap();
+        assert_eq!(size, [960.0, 720.0]);
+        // The next start, at zoom 1: egui-winit makes pixels of the builder's points at the
+        // monitor's scale.
+        let p = builder_position(&pos, 1.0);
+        assert_eq!(((p.x * native).round(), (p.y * native).round()), (300.0, 200.0));
+        assert_eq!([(size[0] * native).round(), (size[1] * native).round()], [1200.0, 900.0]);
+        // A popout opened while the zoom is on: egui-winit also multiplies by the zoom.
+        let p = builder_position(&pos, zoom);
+        assert_eq!(((p.x * ppp).round(), (p.y * ppp).round()), (300.0, 200.0));
+    }
+
+    /// Where the system does not report a position (Wayland), a saved one waiting to be checked
+    /// must not keep the size from being saved.
+    #[test]
+    fn size_is_saved_without_a_position() {
+        let mut p = Placement::new(Some(WindowPos { x: 300, y: 200, scale: 1.0 }));
+        let mut i = info(pos2(0.0, 0.0), [1000.0, 700.0]);
+        i.outer_rect = None;
+        assert_eq!(p.frame(&i, 1.0, 0.0), Frame::default());
+        assert_eq!(p.frame(&i, 1.0, 0.6), Frame { move_to: None, position: None, size: Some([1000.0, 700.0]) });
     }
 }

@@ -492,7 +492,8 @@ fn main() -> eframe::Result<()> {
             placement::usable(settings.window.position, settings.window.size.map_or(1320.0, |s| s[0]))
         };
         if let Some(p) = &restore {
-            viewport = viewport.with_position(placement::builder_position(p));
+            // The main window is created before any zoom applies.
+            viewport = viewport.with_position(placement::builder_position(p, 1.0));
         }
         // A maximized window is not moved onto the pixel: that would end the maximized state.
         launch.restore = restore.filter(|_| !maximized);

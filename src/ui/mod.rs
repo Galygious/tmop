@@ -911,7 +911,8 @@ impl App {
         let spawn = *self.popout_spawn.get_or_insert_with(|| {
             let saved = placement::usable(self.settings.popout.position, popout::desired_size(&skin).x);
             self.popout_placement = placement::Placement::new(saved);
-            saved.as_ref().map(placement::builder_position)
+            let zoom = ctx.zoom_factor();
+            saved.as_ref().map(|p| placement::builder_position(p, zoom))
         });
         if let Some(p) = spawn {
             builder = builder.with_position(p);
