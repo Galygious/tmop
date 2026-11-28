@@ -504,6 +504,8 @@ impl Settings {
 
     /// Parses settings JSON of any known version, migrating it to [`VERSION`].
     pub fn from_json(text: &str) -> Result<Load, String> {
+        // Editors on Windows (Notepad, PowerShell 5) like to start a UTF-8 file with a BOM.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let v: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
         let Value::Object(mut obj) = v else { return Err("settings root must be an object".into()) };
         let outcome = match obj.get("version").map(Value::as_u64) {
@@ -763,6 +765,15 @@ mod tests {
 
     fn parse(text: &str) -> Load {
         Settings::from_json(text).unwrap()
+    }
+
+    #[test]
+    fn a_leading_bom_is_ignored() {
+        let text = r#"{"version":1,"window":{"alwaysOnTop":true}}"#;
+        let plain = parse(text);
+        let bom = parse(&format!("\u{feff}{text}"));
+        assert_eq!(plain.settings, bom.settings);
+        assert!(bom.settings.window.always_on_top);
     }
 
     #[test]

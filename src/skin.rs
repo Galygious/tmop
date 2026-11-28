@@ -428,6 +428,7 @@ impl Skin {
     }
 
     pub fn from_json(text: &str) -> Result<Self, SkinError> {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let skin: Skin = serde_json::from_str(text).map_err(|e| SkinError::Parse(e.to_string()))?;
         if skin.format == 0 || skin.format > SUPPORTED_FORMAT {
             return Err(SkinError::UnsupportedFormat(skin.format));
@@ -658,6 +659,13 @@ mod tests {
       "meters": { "style": "rows", "columns": 2, "auxiliary": false, "positionalPalette": false },
       "typography": { "label": { "size": 10, "weight": "semibold" } }
     }"#;
+
+    #[test]
+    fn a_leading_bom_is_ignored() {
+        let plain = Skin::from_json(CONSOLE).unwrap();
+        let bom = Skin::from_json(&format!("\u{feff}{CONSOLE}")).unwrap();
+        assert_eq!((plain.id, plain.name), (bom.id, bom.name));
+    }
 
     #[test]
     fn colour_parsing() {

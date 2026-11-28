@@ -71,6 +71,7 @@ impl std::error::Error for PaletteError {}
 
 impl PaletteFile {
     pub fn from_json(text: &str) -> Result<Self, PaletteError> {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let doc: Doc = serde_json::from_str(text).map_err(|e| PaletteError::Parse(e.to_string()))?;
         if doc.format == 0 || doc.format > SUPPORTED_FORMAT {
             return Err(PaletteError::UnsupportedFormat(doc.format));
@@ -288,6 +289,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tmop-palettes-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn a_leading_bom_is_ignored() {
+        let p = PaletteFile { id: "x".into(), name: "X".into(), palette: theme::NORD, source: PaletteSource::BuiltIn };
+        let text = p.to_json();
+        assert_eq!(PaletteFile::from_json(&format!("\u{feff}{text}")).unwrap(), PaletteFile::from_json(&text).unwrap());
     }
 
     #[test]
