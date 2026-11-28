@@ -9,7 +9,7 @@ use super::table::{self, Cell as TableCell, Col, TableState};
 use super::theme::{self, with_alpha, Palette};
 use super::widgets::{self, Button, ButtonKind, ButtonSize, Dot, Icon};
 use super::{App, FrameData};
-use crate::metrics::Series;
+use crate::metrics::{Clock, History, SampleStamps, Series};
 use crate::pro::connections::{Conn, Proto};
 use crate::platform::{Os, OS};
 use crate::process::group as pgroup;
@@ -112,9 +112,11 @@ pub struct ProcState {
     pub sel_disk: Option<Series>,
     pub sel_gpu: Option<Series>,
     pub sel_seq: u64,
-    /// CPU and memory trend of every process, one sample per snapshot.
+    /// CPU and memory trend of every process, one sample per snapshot. An exited process still
+    /// listed reads NaN (no data) from then on, so every trend ends at the newest sample.
     pub spark: HashMap<(u32, i64), (Series, Series)>,
-    spark_seq: u64,
+    /// When the trend samples were taken (#208): one ring for all of them.
+    spark_times: SampleStamps,
     conns_table: TableState,
     /// The header search text seen last frame (editing it closes the details view).
     filter_seen: String,
@@ -348,12 +350,17 @@ fn summed_spark(rows: &[ProcessRow], members: &[usize], spark: &HashMap<(u32, i6
         let Some((c, mm)) = spark.get(&(rows[*m].pid, rows[*m].create_time)) else { continue };
         let n = c.values.len().min(SPARK_LEN);
         len = len.max(n);
+        // An exited member adds nothing from then on (NaN) and does not break the group's trend.
         for (k, v) in c.values.iter().skip(c.values.len() - n).enumerate() {
-            cpu[SPARK_LEN - n + k] += v;
+            if !v.is_nan() {
+                cpu[SPARK_LEN - n + k] += v;
+            }
         }
         let n = mm.values.len().min(SPARK_LEN);
         for (k, v) in mm.values.iter().skip(mm.values.len() - n).enumerate() {
-            mem[SPARK_LEN - n + k] += v;
+            if !v.is_nan() {
+                mem[SPARK_LEN - n + k] += v;
+            }
         }
     }
     let (mut c, mut m) = (Series::new(SPARK_LEN), Series::new(SPARK_LEN));
@@ -362,6 +369,31 @@ fn summed_spark(rows: &[ProcessRow], members: &[usize], spark: &HashMap<(u32, i6
         m.push(mem[k]);
     }
     (c, m)
+}
+
+/// Extends the trends by sample `seq` of `hist`, once per sample: a value for each live row in
+/// `rows`, NaN for each exited row still `shown`, and one stamp for all of them in `times`, so
+/// every trend ends at the newest stamp. Rows no longer shown are dropped. False when `seq` was
+/// taken already.
+fn update_trends(spark: &mut HashMap<(u32, i64), (Series, Series)>, times: &mut SampleStamps, hist: &History, seq: u64, rows: &[ProcessRow], shown: &[ProcessRow]) -> bool {
+    if !times.take(hist, seq, SPARK_LEN) {
+        return false;
+    }
+    for r in rows {
+        let e = spark.entry((r.pid, r.create_time)).or_insert_with(|| (Series::new(SPARK_LEN), Series::new(SPARK_LEN)));
+        e.0.push(r.cpu_pct);
+        e.1.push(r.private_working_set as f32);
+    }
+    // `shown` lists the live rows first, then the exited ones.
+    for r in shown.get(rows.len()..).unwrap_or_default() {
+        if let Some(e) = spark.get_mut(&(r.pid, r.create_time)) {
+            e.0.push(f32::NAN);
+            e.1.push(f32::NAN);
+        }
+    }
+    let keep: HashSet<(u32, i64)> = shown.iter().map(|r| (r.pid, r.create_time)).collect();
+    spark.retain(|k, _| keep.contains(k));
+    true
 }
 
 /// Filter tab `view` (3 Windows / System, 4 Services, 5 Suspended) accepts `r`.
@@ -646,6 +678,13 @@ fn samples_text(n: usize, iv: Option<Duration>) -> String {
     }
 }
 
+/// The time the trend columns show (#208): [`SPARK_LEN`] updates of the step their samples are
+/// placed by. That is the sampling interval while the samples are evenly spaced; paused, the
+/// interval sampled at before, as the history strip counts it. Without either, the sample count.
+fn trend_span(clock: Option<Clock<'_>>, iv: Option<Duration>) -> String {
+    samples_text(SPARK_LEN, clock.map(|c| Duration::from_secs_f32(c.step())).or(iv))
+}
+
 fn split_unit(s: &str) -> (&str, &str) {
     s.split_once(' ').unwrap_or((s, ""))
 }
@@ -783,18 +822,9 @@ impl App {
     /// One trend sample per process and snapshot; processes no longer `shown` (live, or exited
     /// and still listed) are dropped.
     fn update_spark(&mut self, fd: &FrameData<'_>, shown: &[ProcessRow]) {
-        if self.proc.spark_seq == fd.snap.seq && !self.proc.spark.is_empty() {
-            return;
+        if update_trends(&mut self.proc.spark, &mut self.proc.spark_times, fd.hist, fd.snap.seq, fd.rows, shown) {
+            ptree::prune(&mut self.proc.collapsed, shown);
         }
-        self.proc.spark_seq = fd.snap.seq;
-        for r in fd.rows {
-            let e = self.proc.spark.entry((r.pid, r.create_time)).or_insert_with(|| (Series::new(SPARK_LEN), Series::new(SPARK_LEN)));
-            e.0.push(r.cpu_pct);
-            e.1.push(r.private_working_set as f32);
-        }
-        let keep: HashSet<(u32, i64)> = shown.iter().map(|r| (r.pid, r.create_time)).collect();
-        self.proc.spark.retain(|k, _| keep.contains(k));
-        ptree::prune(&mut self.proc.collapsed, shown);
     }
 
     /// Feeds the snapshot to the highlights (or clears them when off) and returns the highlight
@@ -1017,7 +1047,7 @@ impl App {
 
         let max_mem = visible.iter().map(|i| rows[*i].private_working_set).max().unwrap_or(1).max(1) as f32;
         let max_io = visible.iter().map(|i| rows[*i].read_bps.max(rows[*i].write_bps)).fold(0.0f64, f64::max).max(1.0) as f32;
-        let span = samples_text(SPARK_LEN, iv);
+        let span = trend_span(self.proc.spark_times.clock(), iv);
         let proc_caps = self.caps.proc;
         // The pids that host a service, for "Go to services": unknown until the list is read (it is
         // started when a menu opens).
@@ -1115,6 +1145,7 @@ impl App {
         let mem_color = fd.metric("memory");
         let icons = &mut self.icons;
         let spark = &self.proc.spark;
+        let trend_clock = self.proc.spark_times.clock();
         let highlights = &self.proc.highlights;
         let entries = &built.entries;
         let p = ui.painter().clone();
@@ -1238,7 +1269,7 @@ impl App {
                                 // An exited process still listed: drawn in red, no action reaches it.
                                 let ghost = *idx >= live_n;
                                 let mark = hold.and_then(|h| highlights.mark(key, now, h)).filter(|m| ghost == matches!(m, Mark::Exited(_)));
-                                let cx = CellCtx { max_mem, max_io, selected: is_sel, depth: *depth, kids: *kids, open: *open, size: built.size.get(idx).copied().unwrap_or(1), agg, logical, per_core, trend, mem_color, st, net_off, tree: tree_view, dim, mark, exited: ghost };
+                                let cx = CellCtx { max_mem, max_io, selected: is_sel, depth: *depth, kids: *kids, open: *open, size: built.size.get(idx).copied().unwrap_or(1), agg, logical, per_core, trend, clock: trend_clock, mem_color, st, net_off, tree: tree_view, dim, mark, exited: ghost };
                                 for (ci, c) in cols.iter().enumerate() {
                                     row.col(|ui| {
                                         if cell_ui(ui, r, *c, &pal, cx, icons, ci == 0, false) {
@@ -1882,6 +1913,8 @@ struct CellCtx<'a> {
     logical: usize,
     per_core: bool,
     trend: Option<(&'a Series, &'a Series)>,
+    /// When the trend samples were taken ([`ProcState::spark_times`]).
+    clock: Option<Clock<'a>>,
     mem_color: Color32,
     st: theme::Status,
     /// The network counters do not run ([`process::netio::state`]): the Network column shows no figure.
@@ -1995,9 +2028,9 @@ fn cell_ui(ui: &mut egui::Ui, r: &ProcessRow, pc: PCol, pal: &Palette, cx: CellC
                 let fill = if child { 0.0 } else { 0.16 };
                 if pc == PCol::CpuTrend {
                     let color = if r.status == Status::NotResponding { cx.st.danger } else { pal.accent };
-                    widgets::sparkline(&p, area, &[(cpu_s, color, (0.0, (cpu_s.max() * 1.2).max(2.0)))], fill, false);
+                    widgets::sparkline_timed(&p, area, &[(cpu_s, color, (0.0, (cpu_s.max() * 1.2).max(2.0)))], fill, false, cx.clock);
                 } else {
-                    widgets::sparkline(&p, area, &[(mem_s, cx.mem_color, auto_range(mem_s, mem_s.max() * 0.02))], fill, false);
+                    widgets::sparkline_timed(&p, area, &[(mem_s, cx.mem_color, auto_range(mem_s, mem_s.max() * 0.02))], fill, false, cx.clock);
                 }
             }
         }
@@ -2131,7 +2164,7 @@ fn csv_of(rows: &[ProcessRow], live: usize, entries: &[Entry], agg: &HashMap<usi
             if *idx >= live {
                 continue;
             }
-            let cx = CellCtx { max_mem: 1.0, max_io: 1.0, selected: false, depth: *depth, kids: *kids, open: *open, size: 1, agg: agg.get(idx).copied(), logical, per_core, trend: None, mem_color: Color32::TRANSPARENT, st: theme::status(&theme::DARK), net_off, tree: false, dim: false, mark: None, exited: false };
+            let cx = CellCtx { max_mem: 1.0, max_io: 1.0, selected: false, depth: *depth, kids: *kids, open: *open, size: 1, agg: agg.get(idx).copied(), logical, per_core, trend: None, clock: None, mem_color: Color32::TRANSPARENT, st: theme::status(&theme::DARK), net_off, tree: false, dim: false, mark: None, exited: false };
             lines.push(data.iter().map(|c| cell_text(&rows[*idx], *c, &cx)).collect());
         }
     }
@@ -2510,7 +2543,7 @@ mod tests {
         let filtered = ptree::build(&rows, &members, Some(&pick), (Column::Cpu, true), &HashSet::new());
         assert!(filtered.iter().any(|t| !t.matched) && filtered.iter().map(|t| t.depth).max() == Some(30));
         let full = ptree::build(&rows, &members, None, (Column::Cpu, true), &HashSet::new());
-        let cx_of = |t: &TreeRow| CellCtx { max_mem: 1.0, max_io: 1.0, selected: t.index == 2, depth: t.depth, kids: usize::from(t.has_children), open: t.expanded, size: 1, agg: None, logical: 8, per_core: false, trend: None, mem_color: pal.accent, st, net_off: false, tree: true, dim: !t.matched, mark: None, exited: false };
+        let cx_of = |t: &TreeRow| CellCtx { max_mem: 1.0, max_io: 1.0, selected: t.index == 2, depth: t.depth, kids: usize::from(t.has_children), open: t.expanded, size: 1, agg: None, logical: 8, per_core: false, trend: None, clock: None, mem_color: pal.accent, st, net_off: false, tree: true, dim: !t.matched, mark: None, exited: false };
         let cols = [PCol::Data(Column::Name), PCol::Data(Column::Pid), PCol::Data(Column::Status), PCol::Data(Column::Cpu), PCol::CpuTrend, PCol::MemTrend];
         for tree in [&filtered, &full] {
             ctx.run_ui(egui::RawInput::default(), |root| {
@@ -2976,6 +3009,78 @@ mod tests {
         assert_eq!(mem.values.iter().copied().collect::<Vec<_>>(), vec![10.0, 11.0, 11.0]);
     }
 
+    /// The trends of all processes share one ring of stamps (#208): each sample extends every
+    /// live process and gives an exited one still listed NaN, so all of them end at the newest
+    /// stamp; a process that started later has a shorter trend; mixed intervals and a stretch
+    /// the page was not drawn are placed by time. The group sum leaves the exited member out.
+    #[test]
+    fn trends_share_one_ring_of_stamps() {
+        use crate::metrics::{History, Snapshot};
+        let (one, two) = (Some(Duration::from_secs(1)), Some(Duration::from_secs(2)));
+        let mut hist = History::new(64);
+        let mut spark: HashMap<(u32, i64), (Series, Series)> = HashMap::new();
+        let mut times = SampleStamps::default();
+        let (a, b, c) = (row(1, 0, 1, "a"), row(2, 1, 2, "b"), row(3, 1, 3, "c"));
+        let mut seq = 0;
+        let mut sample = |t: f64, iv: Option<Duration>, live: &[ProcessRow], shown: &[ProcessRow], drawn: bool, spark: &mut HashMap<(u32, i64), (Series, Series)>, times: &mut SampleStamps| {
+            seq += 1;
+            hist.push_at(&Snapshot::default(), t, iv);
+            if drawn {
+                assert!(update_trends(spark, times, &hist, seq, live, shown));
+                assert!(!update_trends(spark, times, &hist, seq, live, shown), "once per sample");
+            }
+        };
+        let ab = [a.clone(), b.clone()];
+        let abc = [a.clone(), b.clone(), c.clone()];
+        sample(0.0, one, &ab, &ab, true, &mut spark, &mut times);
+        sample(1.0, one, &ab, &ab, true, &mut spark, &mut times);
+        sample(3.0, two, &abc, &abc, true, &mut spark, &mut times);
+        // Two samples while another page was open.
+        sample(5.0, two, &abc, &abc, false, &mut spark, &mut times);
+        sample(7.0, two, &abc, &abc, false, &mut spark, &mut times);
+        sample(9.0, two, &abc, &abc, true, &mut spark, &mut times);
+        // `b` exits and stays listed for a while.
+        let ac = [a.clone(), c.clone()];
+        sample(11.0, two, &ac, &[a.clone(), c.clone(), b.clone()], true, &mut spark, &mut times);
+        let clock = times.clock().expect("a clock");
+        let ages: Vec<_> = clock.ages().collect();
+        assert_eq!(ages, vec![(0.0, false), (1.0, true), (4.0, false), (5.0, false), (5.5, false)]);
+        let len = |spark: &HashMap<(u32, i64), (Series, Series)>, k: (u32, i64)| spark.get(&k).map(|s| s.0.values.len());
+        assert_eq!((len(&spark, (1, 1)), len(&spark, (2, 2)), len(&spark, (3, 3))), (Some(5), Some(5), Some(3)));
+        assert!(spark[&(2, 2)].0.last().is_nan() && spark[&(2, 2)].1.last().is_nan(), "no data after the exit");
+        assert!(clock.covers(5));
+        let rows = vec![a.clone(), b.clone(), c.clone()];
+        let (cpu, _) = summed_spark(&rows, &[0, 1, 2], &spark);
+        assert!(cpu.values.iter().all(|v| !v.is_nan()), "{:?}", cpu.values);
+        // Once it is no longer listed, its trend goes.
+        sample(13.0, two, &ac, &ac, true, &mut spark, &mut times);
+        assert_eq!(len(&spark, (2, 2)), None);
+        assert_eq!(len(&spark, (1, 1)), Some(6));
+    }
+
+    /// The trend columns' "CPU · 60s": 60 updates of the step the samples are placed by; paused,
+    /// of the interval sampled at before; without any sample at an interval, a sample count.
+    #[test]
+    fn trend_spans_follow_the_sample_step() {
+        use crate::metrics::{History, Snapshot};
+        let mut hist = History::new(8);
+        let mut times = SampleStamps::default();
+        let mut spark = HashMap::new();
+        assert_eq!(trend_span(times.clock(), Some(Duration::from_secs(1))), "60s");
+        assert_eq!(trend_span(times.clock(), None), "60 samples");
+        for (k, (t, iv)) in [(0.0, Duration::from_secs(1)), (2.0, Duration::from_secs(2)), (2.5, Duration::from_millis(500))].into_iter().enumerate() {
+            hist.push_at(&Snapshot::default(), t, Some(iv));
+            update_trends(&mut spark, &mut times, &hist, k as u64 + 1, &[], &[]);
+        }
+        assert_eq!(trend_span(times.clock(), Some(Duration::from_millis(500))), "30s");
+        // Paused: a refresh keeps the step it was sampled at.
+        hist.push_at(&Snapshot::default(), 9.0, None);
+        update_trends(&mut spark, &mut times, &hist, 4, &[], &[]);
+        assert_eq!(trend_span(times.clock(), None), "30s");
+        // The clock wins over an interval just changed in the settings (the next sample is not in).
+        assert_eq!(trend_span(times.clock(), Some(Duration::from_secs(2))), "30s");
+    }
+
     #[test]
     fn spans_and_ages() {
         assert_eq!(span_text(15.0), "15s");
@@ -3048,6 +3153,7 @@ mod tests {
                             logical: 8,
                             per_core: false,
                             trend: Some((&series.0, &series.1)),
+                            clock: None,
                             mem_color: pal.accent,
                             st,
                             net_off: true,
