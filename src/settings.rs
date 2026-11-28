@@ -116,6 +116,29 @@ pub struct Window {
     pub maximized: bool,
     /// Show each physical disk on its own instead of the grouped view.
     pub disks_separated: bool,
+    /// Where the main window was last shown neither maximized, minimized nor full screen; it
+    /// opens there again (#203). `None` lets the system place it.
+    pub position: Option<WindowPos>,
+    /// The main window's inner size in points at that time (`[width, height]`).
+    pub size: Option<[f32; 2]>,
+}
+
+/// Where a window was last shown (#203): the top left of its frame in physical pixels, as the
+/// window system reports it (on Windows `GetWindowRect`, which includes the invisible resize
+/// border), and the pixels per point it had there. Saved and restored in the same frame of
+/// reference, so a restart puts the window back on the same pixel.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WindowPos {
+    pub x: i32,
+    pub y: i32,
+    pub scale: f32,
+}
+
+impl Default for WindowPos {
+    fn default() -> Self {
+        Self { x: 0, y: 0, scale: 1.0 }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -159,6 +182,9 @@ pub struct Popout {
     pub mode: String,
     /// The mode to reopen with after `off`.
     pub last_mode: String,
+    /// Where the popout was last shown; it opens there again (#203). `None` lets the system
+    /// place it.
+    pub position: Option<WindowPos>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -330,6 +356,8 @@ impl Default for Window {
             gpus_separated: false,
             maximized: false,
             disks_separated: false,
+            position: None,
+            size: None,
         }
     }
 }
@@ -364,7 +392,7 @@ impl Default for Graphs {
 
 impl Default for Popout {
     fn default() -> Self {
-        Self { skin: "classic".into(), opacity: 1.0, opaque_on_hover: true, mode: "off".into(), last_mode: "topMost".into() }
+        Self { skin: "classic".into(), opacity: 1.0, opaque_on_hover: true, mode: "off".into(), last_mode: "topMost".into(), position: None }
     }
 }
 
@@ -820,6 +848,25 @@ mod tests {
         assert!(Settings::from_json(r#"{"version":1,"window":{"maximized":"yes"}}"#).is_err());
         // TMOG's format has no such key (its `mainWindowPlacement` is dropped).
         assert!(!parse(SAMPLE).settings.window.maximized);
+    }
+
+    /// The windows' places (#203) are new: files without them let the system place the windows,
+    /// and they round-trip without warnings.
+    #[test]
+    fn window_places_round_trip() {
+        let old = parse(r#"{"version":1,"window":{"maximized":true},"popout":{"skin":"classic"}}"#).settings;
+        assert_eq!((old.window.position, old.window.size, old.popout.position), (None, None, None));
+        assert_eq!(parse(SAMPLE).settings.window.position, None, "TMOG's placement is not taken over");
+        let mut s = Settings::default();
+        s.window.position = Some(WindowPos { x: -7, y: 52, scale: 1.25 });
+        s.window.size = Some([1320.0, 860.4]);
+        s.popout.position = Some(WindowPos { x: 1500, y: 120, scale: 1.0 });
+        let load = parse(&s.to_json());
+        assert!(load.unknown_keys.is_empty(), "{:?}", load.unknown_keys);
+        assert_eq!(load.settings, s);
+        // A hand-edited place missing a key still loads.
+        let partial = parse(r#"{"version":1,"window":{"position":{"x":10,"y":20}}}"#).settings;
+        assert_eq!(partial.window.position, Some(WindowPos { x: 10, y: 20, scale: 1.0 }));
     }
 
     #[test]

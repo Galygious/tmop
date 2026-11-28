@@ -21,6 +21,7 @@ pub mod icons;
 pub mod inventory_pages;
 pub mod kit;
 pub mod performance;
+pub mod placement;
 pub mod popout;
 pub mod power_page;
 pub mod pro_pages;
@@ -418,6 +419,9 @@ pub struct Launch {
     /// start that asked one that is not elevated to exit): the pipe and the shortcut are
     /// claimed with retries while that one lets go of them.
     pub replacing: bool,
+    /// The saved position the first window was created at, for its first frame to check
+    /// ([`placement::Placement`]); `None` when there is none or the window opens maximized.
+    pub restore: Option<settings::WindowPos>,
 }
 
 /// [`Page::NAV`] minus the pages `caps` does not support, and minus Docker unless `docker`.
@@ -472,6 +476,13 @@ pub struct App {
     pub settings_dirty: bool,
     /// What of the window's maximized state is remembered, see [`MaximizedMemory`].
     maximized_memory: MaximizedMemory,
+    /// Where the first window (the main window, or the popout of `--popout`) is (#203).
+    placement: placement::Placement,
+    /// The same for the popout next to the main window, while it is open.
+    popout_placement: placement::Placement,
+    /// Where the open popout was created (`None`: by the system). Its builder keeps this for as
+    /// long as it is open: a builder that changes moves the window.
+    popout_spawn: Option<Option<egui::Pos2>>,
     pub catalog: SkinCatalog,
     pub palettes: PaletteCatalog,
     pub palette_ui: settings_page::PaletteUi,
@@ -629,6 +640,9 @@ impl App {
             settings,
             settings_dirty: false,
             maximized_memory: MaximizedMemory::new(settings_maximized),
+            placement: placement::Placement::new(launch.restore),
+            popout_placement: placement::Placement::default(),
+            popout_spawn: None,
             catalog,
             palettes,
             palette_ui: settings_page::PaletteUi::new(main_hwnd(cc)),
@@ -893,8 +907,20 @@ impl App {
         if let Some(icon) = crate::icon::window_icon() {
             builder = builder.with_icon(icon);
         }
+        // Opens where it was last (#203), unless no screen shows that place any more.
+        let spawn = *self.popout_spawn.get_or_insert_with(|| {
+            let saved = placement::usable(self.settings.popout.position, popout::desired_size(&skin).x);
+            self.popout_placement = placement::Placement::new(saved);
+            saved.as_ref().map(placement::builder_position)
+        });
+        if let Some(p) = spawn {
+            builder = builder.with_position(p);
+        }
         let close = ctx.show_viewport_immediate(ViewportId::from_hash_of("tmop-popout"), builder, |ui, _class| {
             let c = self.popout_ui(ui, fd, &skin);
+            if track_window(ui.ctx(), &mut self.popout_placement, &mut self.settings.popout.position, None) {
+                self.settings_dirty = true;
+            }
             c || ui.input(|i| i.viewport().close_requested())
         });
         if close {
@@ -905,6 +931,17 @@ impl App {
     /// Opens or closes the popout and records it in `popout.mode` (`off`, `desktop`, `normal` or
     /// `topMost`) and `popout.lastMode`.
     pub fn set_popout(&mut self, open: bool) {
+        if !open {
+            // Its last place, which a close within the settle time would otherwise lose.
+            if let Some(p) = self.popout_placement.latest().0 {
+                if self.settings.popout.position != Some(p) {
+                    self.settings.popout.position = Some(p);
+                    self.settings_dirty = true;
+                }
+            }
+            self.popout_placement = placement::Placement::default();
+            self.popout_spawn = None;
+        }
         self.popout_open = open;
         let popout = &mut self.settings.popout;
         let new_mode = match (open, popout.mode.as_str()) {
@@ -1124,10 +1161,41 @@ impl eframe::App for App {
         self.docker.ui.detail.terminals.close_for_exit(std::time::Duration::from_secs(1));
         crate::process::netio::set_wanted(false);
         self.save_palette_edits(true);
+        // The windows' last places, also when they had not yet settled (#203).
+        if self.shot.is_none() {
+            let (pos, size) = self.placement.latest();
+            let (pos_slot, size_slot) = if self.popout_only { (&mut self.settings.popout.position, None) } else { (&mut self.settings.window.position, Some(&mut self.settings.window.size)) };
+            self.settings_dirty |= store(pos_slot, pos) | size_slot.is_some_and(|slot| store(slot, size));
+            if self.popout_open && !self.popout_only {
+                self.settings_dirty |= store(&mut self.settings.popout.position, self.popout_placement.latest().0);
+            }
+        }
         if self.settings_dirty {
             self.save_settings();
         }
     }
+}
+
+/// Puts `value` into `slot` when it is a value and differs; true when it did.
+fn store<T: PartialEq>(slot: &mut Option<T>, value: Option<T>) -> bool {
+    match value {
+        Some(v) if slot.as_ref() != Some(&v) => {
+            *slot = Some(v);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// One frame of `placement` for the window of `ctx`'s viewport (#203): moves the window onto its
+/// saved pixel once, and writes a settled position into `pos` and a settled size into `size`.
+/// True when one of them changed.
+fn track_window(ctx: &egui::Context, placement: &mut placement::Placement, pos: &mut Option<settings::WindowPos>, size: Option<&mut Option<[f32; 2]>>) -> bool {
+    let frame = ctx.input(|i| placement.frame(i.viewport(), i.pixels_per_point(), i.time));
+    if let Some(p) = frame.move_to {
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(p));
+    }
+    store(pos, frame.position) | size.is_some_and(|slot| store(slot, frame.size))
 }
 
 /// OpenGL's `GL_RENDERER` for the window, e.g. `llvmpipe (LLVM 21.1.0, 256 bits)`.
@@ -1387,6 +1455,9 @@ impl App {
             if self.popout_ui(root, &fd, &skin) {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
+            if self.shot.is_none() && track_window(ctx, &mut self.placement, &mut self.settings.popout.position, None) {
+                self.settings_dirty = true;
+            }
         } else if self.tray_ui.vis.hidden {
             // Hidden in the notification area: only the popout is drawn.
             if self.popout_open {
@@ -1406,6 +1477,10 @@ impl App {
                         self.settings_dirty = true;
                     }
                 }
+            }
+            // And where it was, and how large, while neither maximized nor minimized (#203).
+            if self.shot.is_none() && track_window(ctx, &mut self.placement, &mut self.settings.window.position, Some(&mut self.settings.window.size)) {
+                self.settings_dirty = true;
             }
             self.replace_poll(ctx);
             if let Some([hi, mid, edge]) = pal.backdrop {
