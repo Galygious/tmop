@@ -665,8 +665,11 @@ impl SampleStamps {
 
     /// Takes the newest sample of `hist`, snapshot generation `seq`, as the next sample of the
     /// rings, keeping the newest `capacity` stamps as [`Series::resize`] and [`Series::push`] keep
-    /// values; the caller then extends each ring by one value. False when `seq` was taken already. A sample that does not follow the one taken before (the page was not drawn, the
-    /// window was hidden) comes after a gap: the rings have no values for the time between.
+    /// values; the caller then extends each ring by one value. False when `seq` was taken already.
+    /// A sample that does not follow the one taken before (the page was not drawn, the window was
+    /// hidden) comes after a gap when the history has one in between, or when the time since the
+    /// one taken before is more than a late sample may be ([`is_gap`]). A frame that came too
+    /// late for one sample (a busy machine at a fast rate) skips it without breaking the trace.
     pub fn take(&mut self, hist: &History, seq: u64, capacity: usize) -> bool {
         if seq == self.seq {
             return false;
@@ -680,7 +683,15 @@ impl SampleStamps {
             self.times.clear();
             return true;
         };
-        let gap = s.gap || !follows || self.times.back().is_some_and(|b| s.t <= b.t);
+        let gap = match self.times.back() {
+            None => false,
+            Some(b) if s.t <= b.t => true,
+            Some(_) if follows => s.gap,
+            Some(b) => {
+                let iv = |step: f32| (step > 0.0).then(|| Duration::from_secs_f32(step));
+                hist.times.iter().rev().take_while(|h| h.t > b.t).any(|h| h.gap) || is_gap(s.t - b.t, iv(self.step), iv(hist.step))
+            }
+        };
         if self.times.len() >= self.capacity {
             self.times.pop_front();
         }
@@ -1134,16 +1145,25 @@ mod tests {
         };
         assert!(take(&mut h, 1, 0.0, one, &mut s));
         assert!(take(&mut h, 2, 1.0, one, &mut s));
-        // Generation 3 is not taken (another page was open).
+        // Generations 3 and 4 are not taken (another page was open): 3 s without values is a gap.
         h.push_at(&Snapshot::default(), 2.0, one);
-        assert!(take(&mut h, 4, 3.0, one, &mut s));
-        assert!(take(&mut h, 5, 5.0, two, &mut s));
-        assert_eq!(s.times.iter().map(|s| (s.t, s.gap)).collect::<Vec<_>>(), [(0.0, false), (1.0, false), (3.0, true), (5.0, false)]);
+        h.push_at(&Snapshot::default(), 3.0, one);
+        assert!(take(&mut h, 5, 4.0, one, &mut s));
+        assert!(take(&mut h, 6, 6.0, two, &mut s));
+        assert_eq!(s.times.iter().map(|s| (s.t, s.gap)).collect::<Vec<_>>(), [(0.0, false), (1.0, false), (4.0, true), (6.0, false)]);
         let c = s.clock().expect("a clock");
-        assert_eq!((c.step(), c.age(1), c.age(3)), (2.0, 1.0, 2.5));
+        assert_eq!((c.step(), c.age(1), c.age(3)), (2.0, 1.0, 3.0));
+        // One generation skipped (a frame too late) is no gap: 4 s at 2 s per sample is a late
+        // sample, as in the history. One skipped with a gap in it (a pause) is one.
+        h.push_at(&Snapshot::default(), 8.0, two);
+        assert!(take(&mut h, 8, 10.0, two, &mut s));
+        assert!(!s.times.back().unwrap().gap);
+        h.push_at(&Snapshot::default(), 20.0, None);
+        assert!(take(&mut h, 10, 21.0, two, &mut s));
+        assert!(s.times.back().unwrap().gap, "the refresh at 20 s had a gap before it");
         // A pause in the history: its gap carries over. The ring keeps the newest four.
-        assert!(take(&mut h, 6, 30.0, two, &mut s));
-        assert_eq!(s.times.iter().map(|s| (s.t, s.gap)).collect::<Vec<_>>(), [(1.0, false), (3.0, true), (5.0, false), (30.0, true)]);
+        assert!(take(&mut h, 11, 50.0, two, &mut s));
+        assert_eq!(s.times.iter().map(|s| (s.t, s.gap)).collect::<Vec<_>>(), [(6.0, false), (10.0, false), (21.0, true), (50.0, true)]);
         // A smaller capacity drops the oldest at the next sample, as the rings' resize does.
         assert!(s.take(&h, 7, 2));
         assert_eq!(s.times.len(), 2);

@@ -2307,6 +2307,13 @@ mod tests {
         let (_, stamps, ring, _) = followed(60, &times, |seq| !(4..=9).contains(&seq), 1);
         assert_eq!(ring.values.iter().copied().collect::<Vec<_>>(), vec![0.0, 1.0, 2.0, 9.0, 10.0, 11.0]);
         assert_eq!(xs(&trace_runs(&ring, stamps.clock(), &axis, 0.0, 0.0, |v| v)), vec![vec![100.0, 90.0, 80.0], vec![10.0, 0.0, -10.0]]);
+        // One frame came too late for sample 5 (a busy machine at 250 ms): skipped, the trace
+        // goes on across it by time instead of breaking into pieces.
+        let q = Some(Duration::from_millis(250));
+        let times: Vec<_> = (0..8).map(|i| (i as f64 * 0.25, q)).collect();
+        let (_, stamps, ring, _) = followed(60, &times, |seq| seq != 5, 1);
+        assert_eq!(ring.values.iter().copied().collect::<Vec<_>>(), vec![0.0, 1.0, 2.0, 3.0, 5.0, 6.0, 7.0]);
+        assert_eq!(xs(&trace_runs(&ring, stamps.clock(), &axis, 0.0, 0.0, |v| v)), vec![vec![100.0, 90.0, 80.0, 60.0, 50.0, 40.0, 30.0]]);
         // A pause of the history itself is a gap too, as in the history's own graphs.
         let (_, stamps, ring, _) = followed(60, &[(0.0, one), (1.0, one), (2.0, one), (12.0, one), (13.0, one)], |_| true, 1);
         assert_eq!(xs(&trace_runs(&ring, stamps.clock(), &axis, 0.0, 0.0, |v| v)), vec![vec![100.0, 90.0], vec![-10.0]]);
