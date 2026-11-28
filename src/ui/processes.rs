@@ -3170,27 +3170,24 @@ mod tests {
                 let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(width, 36.0));
                 for (s, range) in [(&proc.sel_cpu, (0.0, 30.0)), (&proc.sel_mem, auto_range(proc.sel_mem.as_ref().unwrap(), 1.0)), (&proc.sel_disk, (0.0, 5e5)), (&proc.sel_gpu, (0.0, 5.0))] {
                     let s = s.as_ref().unwrap();
-                    // The glide is global; draw again if a frame of another test moved it meanwhile.
-                    loop {
-                        let glide = widgets::spark_glide();
+                    // The glide, smooth, plain and neutral flags the sparklines read are global, but
+                    // only a frame of the real app (`App::update_inner`) sets them and no test runs
+                    // one, so both draws see the same flags even with tests running in parallel.
+                    let draw = |timed: bool| {
                         let mut out = ctx.run_ui(egui::RawInput::default(), |root| {
                             let p = egui::Painter::new(root.ctx().clone(), egui::LayerId::background(), rect.expand(4.0));
-                            widgets::sparkline(&p, rect, &[(s, Color32::WHITE, range)], 0.12, false);
+                            if timed {
+                                widgets::sparkline_timed(&p, rect, &[(s, Color32::WHITE, range)], 0.12, false, clock);
+                            } else {
+                                widgets::sparkline(&p, rect, &[(s, Color32::WHITE, range)], 0.12, false);
+                            }
                         });
                         out.textures_delta.clear();
-                        let old = out.shapes;
-                        let mut out = ctx.run_ui(egui::RawInput::default(), |root| {
-                            let p = egui::Painter::new(root.ctx().clone(), egui::LayerId::background(), rect.expand(4.0));
-                            widgets::sparkline_timed(&p, rect, &[(s, Color32::WHITE, range)], 0.12, false, clock);
-                        });
-                        out.textures_delta.clear();
-                        if widgets::spark_glide() != glide {
-                            continue;
-                        }
-                        assert!(!old.is_empty());
-                        assert!(old == out.shapes, "step {step}, {count} samples, {width} px");
-                        break;
-                    }
+                        out.shapes
+                    };
+                    let old = draw(false);
+                    assert!(!old.is_empty());
+                    assert!(old == draw(true), "step {step}, {count} samples, {width} px");
                 }
             }
         }
