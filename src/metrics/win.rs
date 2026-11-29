@@ -547,8 +547,8 @@ impl Collector {
         }
     }
 
-    /// Each GPU and, while [`gpu_detail`] is on, its processes and sensors. WDDM's counters are the
-    /// base for every vendor; NVML only adds what they lack.
+    /// GPU and per-process utilization from the existing WDDM sample. Optional process memory
+    /// counters and NVIDIA sensor queries are requested only while [`gpu_detail`] is on.
     fn gpu_adapters(&mut self, snap: &mut Snapshot, engines: &[(String, f64)], gpu_mem: &[(String, f64)], gpu_shared: Option<Vec<(String, f64)>>) {
         // Re-listed now and then: LUIDs change with a driver reset or an eGPU.
         if self.dxgi.as_ref().is_none_or(|d| d.0.elapsed() >= DXGI_PERIOD) {
@@ -585,7 +585,7 @@ impl Collector {
         } else {
             listed
         };
-        let (mut adapters, processes) = fold_adapters(known, &uses, &mem, detail);
+        let (mut adapters, processes) = fold_adapters(known, &uses, &mem);
         if detail {
             let nvml = self.nvml.get_or_insert_with(Nvml::load);
             if let Some(n) = nvml {

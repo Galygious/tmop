@@ -176,8 +176,8 @@ pub struct GpuSample {
     pub engines: Vec<(String, f32)>,
     /// Each GPU on its own; the fields above stay the grouped view.
     pub adapters: Vec<GpuAdapter>,
-    /// What each process uses of each GPU (Windows, while [`gpu_detail`] is on); a process on two
-    /// GPUs has an entry for each.
+    /// What each process uses of each GPU (Windows). A process on two GPUs has an entry for each.
+    /// The optional memory fields are sampled while [`gpu_detail`] is on.
     pub processes: Vec<GpuProcessUsage>,
     /// One plain sentence about what the figures leave out, when they do (Linux Intel GPUs:
     /// other users' programs). Shown on the Performance GPU card and by `--dump` only.
@@ -194,6 +194,8 @@ pub struct GpuAdapter {
     pub utilization_pct: f32,
     /// (engine type, %).
     pub engines: Vec<(String, f32)>,
+    /// The sampler received per-process engine counters for this adapter, even if they were idle.
+    pub process_utilization_available: bool,
     pub dedicated_used: Option<u64>,
     pub dedicated_total: Option<u64>,
     pub shared_used: Option<u64>,
@@ -1169,6 +1171,34 @@ mod tests {
         history.push(&Snapshot::default());
         assert!(history.process_rankings_at(0).is_none(), "a preview sample must not borrow another sample's rankings");
         assert_eq!(history.process_rankings_at(1).unwrap().cpu[0].name, "steady");
+    }
+
+    #[test]
+    fn per_adapter_gpu_history_keeps_utilization_without_optional_memory_counters() {
+        let card = |id: &str| (id.into(), id.into(), None, None);
+        let known = [card("busy"), card("idle"), card("unreported")];
+        let engines = [(42, "busy".into(), "Video decode".into(), 31.0), (45, "idle".into(), "3D".into(), 0.0)];
+        // The last card has an adapter-level memory reading, but no per-process engine counters.
+        let mem = common::GpuMemory { adapter_dedicated: [("unreported".into(), 10)].into(), ..Default::default() };
+        let (adapters, processes) = common::fold_adapters(&known, &engines, &mem);
+        let snap = Snapshot { gpu: GpuSample { adapters, processes, ..Default::default() }, ..Default::default() };
+        let rows = [ProcessRow { pid: 42, name: "player".into(), ..Default::default() }];
+        let mut history = History::new(4);
+        let mut sampler = RankingSampler::default();
+        let step = Some(Duration::from_secs(1));
+        history.push_sample(&snap, 0.0, step, |gap| sampler.sample(&snap, &rows, gap));
+        let next = Snapshot::default();
+        history.push_sample(&next, 1.0, step, |gap| sampler.sample(&next, &rows, gap));
+
+        let saved = history.process_rankings_at(1).unwrap();
+        let busy = &saved.gpu_adapters.iter().find(|(id, _)| id == "busy").unwrap().1;
+        let ranked = &busy.utilization.as_ref().unwrap()[0];
+        assert_eq!((ranked.pid, ranked.value), (42, 31.0));
+        assert!(busy.dedicated.is_empty());
+        let idle = &saved.gpu_adapters.iter().find(|(id, _)| id == "idle").unwrap().1;
+        assert!(idle.utilization.as_ref().unwrap().is_empty());
+        assert!(saved.gpu_adapters.iter().all(|(id, _)| id != "unreported"));
+        assert!(history.process_rankings_at(0).unwrap().gpu_adapters.is_empty());
     }
 
     #[test]

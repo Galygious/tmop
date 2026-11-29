@@ -35,7 +35,8 @@ pub struct RateRankings {
 
 #[derive(Debug)]
 pub struct GpuRankings {
-    pub utilization: Vec<RankedProcess<f32>>,
+    /// None when no per-process utilization counters were available for this card.
+    pub utilization: Option<Vec<RankedProcess<f32>>>,
     pub dedicated: Vec<RankedProcess<u64>>,
 }
 
@@ -68,19 +69,23 @@ impl RankingSampler {
         let io = rank_rates(rows, |r| r.read_bps, |r| r.write_bps);
         let network = matches!(netio::state(), netio::State::Running).then(|| rank_rates(rows, |r| r.net_recv_bps, |r| r.net_send_bps));
         let gpu = rank(rows, |r| positive_pct(r.gpu_pct), f32::total_cmp);
-        let gpu_adapters = if snap.gpu.processes.is_empty() {
-            Vec::new()
-        } else {
-            let mut by_adapter = HashMap::<&str, HashMap<u32, _>>::new();
-            for p in &snap.gpu.processes {
-                by_adapter.entry(p.gpu_id.as_str()).or_default().insert(p.pid, p);
+        let mut by_adapter = HashMap::<&str, HashMap<u32, _>>::new();
+        for p in &snap.gpu.processes {
+            by_adapter.entry(p.gpu_id.as_str()).or_default().insert(p.pid, p);
+        }
+        let gpu_adapters = snap.gpu.adapters.iter().filter_map(|adapter| {
+            let procs = by_adapter.get(adapter.id.as_str());
+            if !adapter.process_utilization_available && procs.is_none() {
+                return None;
             }
-            by_adapter.into_iter().map(|(id, procs)| {
-                let utilization = rank(rows, |r| positive_pct(procs.get(&r.pid)?.utilization_pct), f32::total_cmp);
-                let dedicated = rank(rows, |r| procs.get(&r.pid)?.dedicated.filter(|&v| v > 0), u64::cmp);
-                (id.to_string(), GpuRankings { utilization, dedicated })
-            }).collect()
-        };
+            let utilization = adapter.process_utilization_available.then(|| procs.map_or_else(Vec::new, |procs| {
+                rank(rows, |r| positive_pct(procs.get(&r.pid)?.utilization_pct), f32::total_cmp)
+            }));
+            let dedicated = procs.map_or_else(Vec::new, |procs| {
+                rank(rows, |r| procs.get(&r.pid)?.dedicated.filter(|&v| v > 0), u64::cmp)
+            });
+            Some((adapter.id.clone(), GpuRankings { utilization, dedicated }))
+        }).collect();
         Some(Arc::new(ProcessRankings { cpu, memory, memory_growth, io, network, gpu, gpu_adapters }))
     }
 }

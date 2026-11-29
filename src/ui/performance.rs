@@ -1583,12 +1583,12 @@ fn draw_gpu_rankings(ui: &egui::Ui, fd: &FrameData<'_>, panel: Rect, hover: Opti
     };
     let card = adapter.and_then(|id| sample.gpu_adapters.iter().find_map(|(key, data)| (key == id).then_some(data)));
     let utilization = match adapter {
-        None => sample.gpu.as_slice(),
-        Some(_) => card.map_or(&[][..], |data| data.utilization.as_slice()),
+        None => Some(sample.gpu.as_slice()),
+        Some(_) => card.and_then(|data| data.utilization.as_deref()),
     };
     let top = rank_group(p, fd, content, 0, "GPU usage");
-    let empty = if adapter.is_some() && card.is_none() { "No per-process reading for this GPU" } else { "No measured GPU use" };
-    draw_ranked_rows(ui, fd, top, utilization, "GPU usage", empty, PROCESS_ROW_H, cpu_text, act);
+    let empty = if utilization.is_some() { "No measured GPU use by listed processes" } else { "Per-process GPU usage unavailable for this sample" };
+    draw_ranked_rows(ui, fd, top, utilization.unwrap_or_default(), "GPU usage", empty, PROCESS_ROW_H, cpu_text, act);
     let memory = rank_group(p, fd, content, 1, "Dedicated GPU memory");
     let empty = if adapter.is_none() { "Select a separate GPU for per-card memory" } else { "No dedicated memory reported for these processes" };
     draw_ranked_rows(ui, fd, memory, card.map_or(&[][..], |data| data.dedicated.as_slice()), "GPU memory", empty, PROCESS_ROW_H, |bytes| format_bytes(bytes as f64), act);

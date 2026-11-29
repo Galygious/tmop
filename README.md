@@ -55,7 +55,8 @@ In **Performance**, hover over a chart to inspect a sample and its available pro
 Click a point to keep that sample selected as you switch devices, then press Esc
 to clear it. Click a running process in a ranking to find it in **Processes**. To see a graphics
 card's engine and memory histories on a multi-GPU system, right-click **GPU** and choose
-**Show GPUs separately**. The Thermals page gives each reported sensor its own history.
+**Show GPUs separately**. Windows records per-card process utilization even while you're viewing
+another Performance page. The Thermals page gives each reported sensor its own history.
 
 | See your computer's performance live | Find and close programs |
 |---|---|
