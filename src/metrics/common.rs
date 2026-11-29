@@ -253,17 +253,17 @@ pub fn disk_firmware(raw: &str) -> String {
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// One engine reading: (pid, adapter, engine type, %).
+/// One engine reading: (pid, adapter, engine name including its node when known, %).
 pub type EngineUse = (u32, String, String, f64);
 
-/// System GPU % = busiest (adapter, engine type) summed over processes; per-process GPU % = that
-/// process's busiest engine type. The engines listed are the busiest adapter's.
+/// System GPU % = busiest (adapter, engine) summed over processes; per-process GPU % = that
+/// process's busiest engine across adapters. The engines listed are the busiest adapter's.
 pub fn fold_gpu(items: impl IntoIterator<Item = EngineUse>) -> (GpuSample, HashMap<u32, f32>) {
     let mut by_engine: HashMap<(String, String), f64> = HashMap::new();
-    let mut by_pid: HashMap<u32, HashMap<String, f64>> = HashMap::new();
+    let mut by_pid: HashMap<u32, HashMap<(String, String), f64>> = HashMap::new();
     for (pid, adapter, eng, v) in items {
-        *by_engine.entry((adapter, eng.clone())).or_default() += v;
-        *by_pid.entry(pid).or_default().entry(eng).or_default() += v;
+        *by_engine.entry((adapter.clone(), eng.clone())).or_default() += v;
+        *by_pid.entry(pid).or_default().entry((adapter, eng)).or_default() += v;
     }
     let mut gpu = GpuSample { available: true, ..Default::default() };
     let busiest = by_engine.iter().max_by(|a, b| a.1.total_cmp(b.1)).map(|((l, _), _)| l.clone());
